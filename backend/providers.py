@@ -167,10 +167,10 @@ class MockProvider(ProviderAdapter):
     async def generate(self, *, model_id: str, messages: list[dict[str, Any]], max_tokens: int, temperature: float, seed: int | None, tools: list[dict[str, Any]] | None = None) -> ProviderMessage:
         self.calls += 1
         prompt = str(messages[-1].get("content", ""))
-        if "OPERATIONAL_PLAN_JSON" in prompt:
+        if "needs_external_information" in prompt and "answer_strategy" in prompt:
             value = {"needs_external_information": False, "information_needed": [], "planned_tools": [], "answer_strategy": "answer directly"}
             return ProviderMessage(final_answer=json.dumps(value), operational_plan=value, usage={"input_tokens": 10, "output_tokens": 10, "total_tokens": 20})
-        if "VERIFICATION_JSON" in prompt:
+        if '"needs_correction"' in prompt and '"issues"' in prompt:
             value = {"valid": True, "issues": [], "needs_correction": False}
             return ProviderMessage(final_answer=json.dumps(value), verification=value, usage={"input_tokens": 10, "output_tokens": 8, "total_tokens": 18})
         answer = prompt.split("TASK:", 1)[-1].splitlines()[0].strip() if "TASK:" in prompt else "OK"

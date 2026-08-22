@@ -17,6 +17,24 @@ EventCallback = Callable[[str, str | None, dict[str, Any]], Awaitable[None]]
 ToolEvidenceCallback = Callable[[str, dict[str, Any], dict[str, Any] | None, dict[str, Any] | None, float], None]
 
 
+def parse_structured_response(value: str) -> Any:
+    """Decode JSON while tolerating provider-added labels and Markdown fences."""
+    text = value.strip().lstrip("\ufeff")
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as direct_error:
+        decoder = json.JSONDecoder()
+        for index, character in enumerate(text):
+            if character not in "{[":
+                continue
+            try:
+                decoded, _ = decoder.raw_decode(text, index)
+            except json.JSONDecodeError:
+                continue
+            return decoded
+        raise direct_error
+
+
 @dataclass
 class RuntimeResult:
     final_answer: str
@@ -134,12 +152,21 @@ class HarnessRuntime:
     async def _h2(self, provider: ProviderAdapter, scheduler: ProviderScheduler, provider_id: str, model_id: str, task: dict[str, Any], limits: HarnessLimits, temperature: float, seed: int, event: EventCallback, tool_evidence: ToolEvidenceCallback) -> RuntimeResult:
         result = RuntimeResult(final_answer="")
         await event("plan", "PLANNING", {})
-        plan_prompt = "Return only a concise OPERATIONAL_PLAN_JSON object with needs_external_information, information_needed, planned_tools, and answer_strategy. Do not include private reasoning.\nTASK: " + task["prompt"]
+        plan_prompt = (
+            "Return only one valid JSON object. Do not add a label, prose, or Markdown fences. "
+            'Use exactly this schema: {"needs_external_information": false, "information_needed": [], '
+            '"planned_tools": [], "answer_strategy": "concise public strategy"}. '
+            "Do not include private reasoning.\nTASK: " + task["prompt"]
+        )
         plan_message = await self._call(result, provider, scheduler, provider_id, model_id, [{"role": "user", "content": plan_prompt}], limits, temperature, seed, event)
         try:
-            plan = plan_message.operational_plan or json.loads(plan_message.final_answer or "")
+            plan = plan_message.operational_plan or parse_structured_response(plan_message.final_answer or "")
         except json.JSONDecodeError as exc:
             raise ProviderError("Invalid operational plan JSON", "INVALID_STRUCTURED_OUTPUT") from exc
+        if isinstance(plan, dict) and isinstance(plan.get("OPERATIONAL_PLAN_JSON"), dict):
+            plan = plan["OPERATIONAL_PLAN_JSON"]
+        elif isinstance(plan, dict) and isinstance(plan.get("operational_plan"), dict):
+            plan = plan["operational_plan"]
         if not isinstance(plan, dict):
             raise ProviderError("Operational plan must be a JSON object", "INVALID_STRUCTURED_OUTPUT")
         required = {"needs_external_information", "information_needed", "planned_tools", "answer_strategy"}
@@ -154,12 +181,21 @@ class HarnessRuntime:
         result.draft = result.final_answer
         await event("draft", "DRAFTING", {"length": len(result.draft)})
         await event("verification", "VERIFYING", {})
-        verify_prompt = f"Return only VERIFICATION_JSON with valid, issues, needs_correction. Check factual support, requirements, calculations, conflicts, completeness, and format. Do not reveal private reasoning.\nTASK: {task['prompt']}\nDRAFT: {result.draft}"
+        verify_prompt = (
+            "Return only one valid JSON object. Do not add a label, prose, or Markdown fences. "
+            'Use exactly this schema: {"valid": true, "issues": [], "needs_correction": false}. '
+            "Check factual support, requirements, calculations, conflicts, completeness, and format. "
+            f"Do not reveal private reasoning.\nTASK: {task['prompt']}\nDRAFT: {result.draft}"
+        )
         verification_message = await self._call(result, provider, scheduler, provider_id, model_id, [{"role": "user", "content": verify_prompt}], limits, temperature, seed + 1000, event)
         try:
-            verification = verification_message.verification or json.loads(verification_message.final_answer or "")
+            verification = verification_message.verification or parse_structured_response(verification_message.final_answer or "")
         except json.JSONDecodeError as exc:
             raise ProviderError("Invalid verification JSON", "INVALID_STRUCTURED_OUTPUT") from exc
+        if isinstance(verification, dict) and isinstance(verification.get("VERIFICATION_JSON"), dict):
+            verification = verification["VERIFICATION_JSON"]
+        elif isinstance(verification, dict) and isinstance(verification.get("verification"), dict):
+            verification = verification["verification"]
         if not isinstance(verification, dict):
             raise ProviderError("Verification must be a JSON object", "INVALID_STRUCTURED_OUTPUT")
         if not {"valid", "issues", "needs_correction"}.issubset(verification):

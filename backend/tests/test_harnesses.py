@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from backend.domain import HarnessId
-from backend.harnesses import HarnessRuntime
+from backend.harnesses import HarnessRuntime, parse_structured_response
 from backend.providers import MockProvider, ProviderAdapter, ProviderError, ProviderMessage
 from backend.scheduler import ProviderScheduler
 from backend.schemas import HarnessLimits, RateLimitConfig, ToolCall
@@ -52,6 +54,20 @@ async def test_h2_records_structured_plan_and_h3_one_verification():
     assert sum(kind == "verification" for kind, _, _ in events) == 1
 
 
+@pytest.mark.parametrize("value", [
+    '```json\n{"valid": true}\n```',
+    'VERIFICATION_JSON:\n{"valid": true}',
+    'Here is the requested object:\n{"valid": true}\nDone.',
+])
+def test_structured_response_tolerates_provider_formatting(value):
+    assert parse_structured_response(value) == {"valid": True}
+
+
+def test_structured_response_still_rejects_text_without_json():
+    with pytest.raises(json.JSONDecodeError):
+        parse_structured_response("This is not structured output.")
+
+
 class WrongStructuredShapeProvider(MockProvider):
     def __init__(self, marker: str, encoded_value: str):
         super().__init__("openai")
@@ -68,14 +84,42 @@ class WrongStructuredShapeProvider(MockProvider):
 @pytest.mark.parametrize([
     "harness", "marker", "expected_message",
 ], [
-    (HarnessId.H2, "OPERATIONAL_PLAN_JSON", "Operational plan must be a JSON object"),
-    (HarnessId.H3, "VERIFICATION_JSON", "Verification must be a JSON object"),
+    (HarnessId.H2, "needs_external_information", "Operational plan must be a JSON object"),
+    (HarnessId.H3, '"needs_correction"', "Verification must be a JSON object"),
 ])
 async def test_wrong_structured_json_shape_is_normalized(harness, marker, expected_message, encoded_value):
     with pytest.raises(ProviderError) as captured:
         await _run(harness, WrongStructuredShapeProvider(marker, encoded_value))
     assert captured.value.code == "INVALID_STRUCTURED_OUTPUT"
     assert captured.value.message == expected_message
+
+
+class DecoratedStructuredProvider(MockProvider):
+    async def generate(self, **kwargs):
+        prompt = str(kwargs["messages"][-1].get("content", ""))
+        if "needs_external_information" in prompt and "answer_strategy" in prompt:
+            return ProviderMessage(
+                final_answer=(
+                    'OPERATIONAL_PLAN_JSON:\n```json\n{"needs_external_information": false, '
+                    '"information_needed": [], "planned_tools": [], "answer_strategy": "direct"}\n```'
+                ),
+                usage={},
+            )
+        if '"needs_correction"' in prompt and '"issues"' in prompt:
+            return ProviderMessage(
+                final_answer=(
+                    '```json\n{"VERIFICATION_JSON": {"valid": true, "issues": [], '
+                    '"needs_correction": false}}\n```'
+                ),
+                usage={},
+            )
+        return await super().generate(**kwargs)
+
+
+@pytest.mark.parametrize("harness", [HarnessId.H2, HarnessId.H3])
+async def test_decorated_structured_outputs_complete(harness):
+    result, _, _ = await _run(harness, DecoratedStructuredProvider("openai"))
+    assert result.final_answer
 
 
 class ToolLoopProvider(MockProvider):
