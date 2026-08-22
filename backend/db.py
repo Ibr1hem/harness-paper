@@ -278,6 +278,18 @@ class Database:
         self, experiment_id: str, run_id: str, tool_id: str, input_value: dict[str, Any],
         output: dict[str, Any] | None, error: dict[str, Any] | None, latency_ms: float,
     ) -> None:
+        event_metadata = {"tool_id": tool_id, "success": error is None, "latency_ms": latency_ms}
+        if tool_id == "web_search":
+            event_metadata.update({
+                "tool_name": "search", "search_provider": (output or {}).get("provider", "searxng"),
+                "query": input_value.get("query"),
+                "result_count": len((output or {}).get("results", [])),
+                "status": "success" if error is None else "error",
+                "error_type": (error or {}).get("code"),
+                "infrastructure": bool((error or {}).get("infrastructure")),
+                "rate_limited": bool((error or {}).get("rate_limited")),
+                "upstream_failures": (output or {}).get("metadata", {}).get("unresponsive_engines", []),
+            })
         with self.transaction() as connection:
             connection.execute(
                 """INSERT INTO tool_observations(observation_id,experiment_id,run_id,tool_id,
@@ -289,7 +301,7 @@ class Database:
             )
             self._event(
                 connection, experiment_id, run_id, "tool_result", "COMPLETED" if error is None else "FAILED",
-                {"tool_id": tool_id, "success": error is None, "latency_ms": latency_ms}, "TOOL_EXECUTION",
+                event_metadata, "TOOL_EXECUTION",
             )
 
     def create_retry_runs(self, experiment_id: str) -> int:

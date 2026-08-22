@@ -15,7 +15,7 @@ from backend.providers import (
     ProviderError,
     provider_error,
 )
-from backend.tools import BraveSearchProvider, ToolError, WebRetriever, validate_public_url
+from backend.tools import SearXNGSearchProvider, ToolError, WebRetriever, validate_public_url
 
 
 def test_openai_responses_text_tool_usage_normalization():
@@ -71,14 +71,15 @@ def test_public_url_is_accepted_with_public_dns():
     assert validate_public_url("https://example.com/page", resolver=lambda *_args, **_kwargs: [(None, None, None, None, ("93.184.216.34", 443))]) == "https://example.com/page"
 
 
-def test_search_missing_credentials_and_normalized_result(monkeypatch):
-    missing = BraveSearchProvider("https://search.test", None, 1, 2, "test")
-    with pytest.raises(ToolError) as captured: missing.search({"query": "x"})
-    assert captured.value.code == "SEARCH_UNAVAILABLE"
-    response = httpx.Response(200, json={"web": {"results": [{"title": "T", "url": "https://example.com", "description": "S"}]}})
-    monkeypatch.setattr(httpx, "get", lambda *args, **kwargs: response)
-    result = BraveSearchProvider("https://search.test", "secret", 1, 2, "test").search({"query": "q"})
-    assert result == {"query": "q", "results": [{"title": "T", "url": "https://example.com", "snippet": "S", "published_at": None}]}
+def test_searxng_normalized_result():
+    response = httpx.Response(200, json={"results": [{"title": "T", "url": "https://example.com", "content": "S", "engine": "bing"}]})
+    provider = SearXNGSearchProvider(
+        "http://localhost:8080", 1, 2, "test", http_get=lambda *args, **kwargs: response,
+        url_validator=lambda url: url,
+    )
+    result = provider.search({"query": "q"})
+    assert result["provider"] == "searxng"
+    assert result["results"] == [{"title": "T", "url": "https://example.com/", "snippet": "S", "published_at": None, "engine": "bing", "score": None}]
 
 
 class FakeResponse:

@@ -59,7 +59,7 @@ def git_commit(root: Path) -> str:
         return "unavailable-no-commit"
 
 
-def _snapshot(db: Database, manifest: dict[str, Any]) -> dict[str, Any]:
+def _snapshot(db: Database, manifest: dict[str, Any], search_metadata: dict[str, Any]) -> dict[str, Any]:
     commit = git_commit(Path(__file__).resolve().parents[1])
     models = db.fetch_all(
         f"SELECT * FROM models WHERE model_id IN ({','.join('?' for _ in manifest['selected_model_ids'])})",
@@ -88,6 +88,7 @@ def _snapshot(db: Database, manifest: dict[str, Any]) -> dict[str, Any]:
             "effective_date": model.get("price_effective_date"), "verified_at": model.get("price_verified_at"),
         } for model in models},
         "environment_metadata": {"python": platform.python_version(), "platform": platform.platform()},
+        "search_environment": search_metadata,
     }
 
 
@@ -95,9 +96,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
     db = Database(settings.database_path)
     tools = ToolRegistry(
-        search_provider=settings.search_provider, search_base_url=settings.search_base_url,
-        search_api_key=os.getenv("SEARCH_API_KEY"), user_agent=settings.user_agent,
-        timeout=settings.web_timeout_seconds, max_search_results=settings.max_search_results,
+        search_provider=settings.search_provider, searxng_base_url=settings.searxng_base_url,
+        searxng_language=settings.searxng_language,
+        searxng_safesearch=settings.searxng_safesearch,
+        searxng_version=settings.searxng_version,
+        searxng_engines=settings.searxng_engines, user_agent=settings.user_agent,
+        timeout=settings.web_timeout_seconds, search_timeout=settings.searxng_timeout_seconds,
+        max_search_results=settings.max_search_results,
         max_chars_per_page=settings.max_chars_per_page,
         max_response_bytes=settings.web_max_response_bytes,
     )
@@ -128,7 +133,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 task.cancel()
 
     app = FastAPI(title="HarnessShift v3", version="3.0.0", lifespan=lifespan)
-    app.state.db, app.state.engine, app.state.settings = db, engine, settings
+    app.state.db, app.state.engine, app.state.settings, app.state.tools = db, engine, settings, tools
     app.add_middleware(
         CORSMiddleware, allow_origins=list(settings.cors_origins), allow_credentials=True,
         allow_methods=["*"], allow_headers=["*"],
@@ -291,7 +296,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not item:
             raise HTTPException(404, "Experiment not found")
         try:
-            return db.lock_experiment(experiment_id, _snapshot(db, item["manifest"]))
+            return db.lock_experiment(experiment_id, _snapshot(db, item["manifest"], tools.search_metadata()))
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
 
@@ -318,6 +323,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             cap = manifest["budget"]["provider_caps_usd"].get(provider)
             checks.append({"section": "Research configuration", "id": f"budget:{provider}", "ok": bool(cap and cap > 0), "message": f"{provider.title()} budget cap configured" if cap else f"{provider.title()} budget cap is missing"})
         required_tools = {tool for task in selected_tasks if task["tool_requirement"] not in {"none", "optional"} for tool in task["allowed_tools"]}
+        search_required = "web_search" in required_tools
+        if search_required:
+            search_health = tools.check_search()
+            checks.extend([
+                {"section": "Required tools", "id": "searxng:configured", "ok": bool(search_health["configured"]), "required": True, "message": "SearXNG configured" if search_health["configured"] else search_health.get("message", "SearXNG is not configured")},
+                {"section": "Required tools", "id": "searxng:reachable", "ok": bool(search_health["reachable"]), "required": True, "message": "SearXNG reachable" if search_health["reachable"] else search_health.get("message", "SearXNG is unavailable")},
+                {"section": "Required tools", "id": "searxng:json", "ok": bool(search_health["json_enabled"]), "required": True, "message": "SearXNG JSON API enabled" if search_health["json_enabled"] else search_health.get("message", "SearXNG JSON API is unavailable")},
+            ])
+        else:
+            checks.append({"section": "Not required", "id": "searxng:not-required", "ok": True, "required": False, "message": "SearXNG not required by this experiment"})
         tool_health = tools.health()
         for tool, health in sorted(tool_health.items()):
             required = tool in required_tools
@@ -414,6 +429,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def system_health() -> dict[str, Any]:
         recent = db.fetch_one("SELECT COUNT(*) AS count FROM events WHERE event_type='rate_limit' AND timestamp>=datetime('now','-1 hour')")
         return {"database": {"ok": True}, "providers": provider_status, "provider_mode": settings.provider_mode, "tools": tools.health(), "recent_rate_limits": recent["count"], "active_experiments": [key for key, task in engine.tasks.items() if not task.done()]}
+
+    @app.post("/api/tools/search/check")
+    def check_search() -> dict[str, Any]:
+        return tools.check_search()
 
     @app.post("/api/decision-log", status_code=201)
     def add_decision(payload: DecisionLogCreate) -> dict[str, Any]:

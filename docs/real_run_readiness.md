@@ -6,6 +6,6 @@ Pilot 0 loads ten frozen models, H0–H3, five fixture tasks, and one repetition
 
 Configure or acknowledge pricing provenance and positive provider/global caps before lock. Lock freezes pricing and configuration. Post-lock preflight validates the Git commit, credentials, exact models, task-aware tools, harnesses, benchmark, scheduler, and budgets. Start stays disabled until it passes.
 
-Search uses a backend-only Brave key. Page retrieval is GET-only with DNS/IP SSRF checks, redirect, timeout, content-type, byte, page-count, and text bounds. Python is arithmetic-only, not host execution.
+Search discovery uses a self-hosted SearXNG JSON endpoint with bounded, sanitized results. Page retrieval remains separate and GET-only with DNS/IP SSRF checks, redirect, timeout, content-type, byte, page-count, and text bounds. Python is arithmetic-only, not host execution.
 
 Restart never resumes paid work: active work returns to queued state, the experiment becomes paused, reservations are reconciled, and explicit Resume is required.

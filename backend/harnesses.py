@@ -117,7 +117,11 @@ class HarnessRuntime:
                 except ToolError as exc:
                     latency = (time.perf_counter() - started) * 1000
                     output = None
-                    error = {"code": exc.code, "message": str(exc)}
+                    error = {
+                        "code": exc.code, "message": str(exc),
+                        "infrastructure": exc.infrastructure,
+                        "retryable": exc.retryable, "rate_limited": exc.rate_limited,
+                    }
                     result.tool_failures += 1
                     call_id = call.call_id or f"call_{result.tool_calls}"
                     messages.append({"type": "function_call_output", "call_id": call_id, "output": json.dumps({"error": error})})
