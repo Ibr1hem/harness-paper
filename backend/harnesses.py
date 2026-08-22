@@ -140,6 +140,8 @@ class HarnessRuntime:
             plan = plan_message.operational_plan or json.loads(plan_message.final_answer or "")
         except json.JSONDecodeError as exc:
             raise ProviderError("Invalid operational plan JSON", "INVALID_STRUCTURED_OUTPUT") from exc
+        if not isinstance(plan, dict):
+            raise ProviderError("Operational plan must be a JSON object", "INVALID_STRUCTURED_OUTPUT")
         required = {"needs_external_information", "information_needed", "planned_tools", "answer_strategy"}
         if not required.issubset(plan):
             raise ProviderError("Operational plan is missing required fields", "INVALID_STRUCTURED_OUTPUT")
@@ -158,6 +160,8 @@ class HarnessRuntime:
             verification = verification_message.verification or json.loads(verification_message.final_answer or "")
         except json.JSONDecodeError as exc:
             raise ProviderError("Invalid verification JSON", "INVALID_STRUCTURED_OUTPUT") from exc
+        if not isinstance(verification, dict):
+            raise ProviderError("Verification must be a JSON object", "INVALID_STRUCTURED_OUTPUT")
         if not {"valid", "issues", "needs_correction"}.issubset(verification):
             raise ProviderError("Verification is missing required fields", "INVALID_STRUCTURED_OUTPUT")
         result.verification = verification

@@ -4,7 +4,7 @@ import pytest
 
 from backend.domain import HarnessId
 from backend.harnesses import HarnessRuntime
-from backend.providers import MockProvider, ProviderAdapter, ProviderMessage
+from backend.providers import MockProvider, ProviderAdapter, ProviderError, ProviderMessage
 from backend.scheduler import ProviderScheduler
 from backend.schemas import HarnessLimits, RateLimitConfig, ToolCall
 from backend.tools import ToolRegistry
@@ -52,6 +52,32 @@ async def test_h2_records_structured_plan_and_h3_one_verification():
     assert sum(kind == "verification" for kind, _, _ in events) == 1
 
 
+class WrongStructuredShapeProvider(MockProvider):
+    def __init__(self, marker: str, encoded_value: str):
+        super().__init__("openai")
+        self.marker, self.encoded_value = marker, encoded_value
+
+    async def generate(self, **kwargs):
+        prompt = str(kwargs["messages"][-1].get("content", ""))
+        if self.marker in prompt:
+            return ProviderMessage(final_answer=self.encoded_value, usage={})
+        return await super().generate(**kwargs)
+
+
+@pytest.mark.parametrize("encoded_value", ["42", "[]", "null", '"not an object"'])
+@pytest.mark.parametrize([
+    "harness", "marker", "expected_message",
+], [
+    (HarnessId.H2, "OPERATIONAL_PLAN_JSON", "Operational plan must be a JSON object"),
+    (HarnessId.H3, "VERIFICATION_JSON", "Verification must be a JSON object"),
+])
+async def test_wrong_structured_json_shape_is_normalized(harness, marker, expected_message, encoded_value):
+    with pytest.raises(ProviderError) as captured:
+        await _run(harness, WrongStructuredShapeProvider(marker, encoded_value))
+    assert captured.value.code == "INVALID_STRUCTURED_OUTPUT"
+    assert captured.value.message == expected_message
+
+
 class ToolLoopProvider(MockProvider):
     async def generate(self, **kwargs):
         return ProviderMessage(tool_calls=[ToolCall(id="calculator", arguments={"expression": "2+2"})], usage={})
@@ -79,4 +105,3 @@ async def test_timeout_is_enforced():
             limits=HarnessLimits(max_output_tokens=10, max_total_tokens=20, timeout_seconds=0.01),
             temperature=0, seed=1, event=event, tool_evidence=lambda *_: None,
         )
-
