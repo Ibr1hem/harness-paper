@@ -32,9 +32,29 @@ def test_control_recovery_events_remain_visible_in_quality_control(db, manifest)
     run = db.list_runs(experiment["experiment_id"])[0]
     db.add_event(experiment["experiment_id"], run["run_id"], "plan_normalized", "PLANNING", {"warnings": ["safe fallback"]})
     db.add_event(experiment["experiment_id"], run["run_id"], "tool_call_rejected", "TOOL_EXECUTION", {"tool_id": "evaluate"})
+    db.update_run(run["run_id"], "COMPLETED", final_answer="answer", score=1)
 
     warnings = AnalysisEngine(db).overview(experiment["experiment_id"])["qc"]
     assert {item["code"] for item in warnings} == {"PLAN_NORMALIZED", "DISALLOWED_TOOL_ATTEMPT"}
+    assert {item["resolution_status"] for item in warnings} == {"recovered"}
+
+
+def test_historical_instrumentation_failure_is_resolved_by_completed_descendant(db, manifest):
+    experiment = db.create_experiment({**manifest, "selected_harnesses": ["H3"]})
+    db.lock_experiment(experiment["experiment_id"], {"pricing_snapshot": {}})
+    original = db.list_runs(experiment["experiment_id"])[0]
+    db.update_run(original["run_id"], "FAILED", error_code="ENGINE_ERROR", error_message="old bug")
+    db.set_experiment_status(experiment["experiment_id"], "COMPLETED")
+    db.create_retry_runs(experiment["experiment_id"])
+    replacement = db.list_runs(experiment["experiment_id"])[1]
+    db.update_run(replacement["run_id"], "COMPLETED", final_answer="answer", score=1)
+
+    finding = next(
+        item for item in AnalysisEngine(db).overview(experiment["experiment_id"])["qc"]
+        if item["code"] == "INSTRUMENTATION_FAILURE"
+    )
+    assert finding["resolution_status"] == "resolved"
+    assert finding["resolved_by_run_id"] == replacement["run_id"]
 
 
 def test_export_formats_and_package(db, manifest, tmp_path):

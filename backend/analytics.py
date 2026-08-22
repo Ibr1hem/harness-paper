@@ -97,17 +97,40 @@ class AnalysisEngine:
     @staticmethod
     def quality_control(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         warnings = []
+        children: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for candidate in runs:
+            if candidate.get("parent_run_id"):
+                children[candidate["parent_run_id"]].append(candidate)
+
+        def completed_descendant(run_id: str) -> dict[str, Any] | None:
+            pending = list(children.get(run_id, []))
+            while pending:
+                candidate = pending.pop(0)
+                if candidate["status"] == "COMPLETED":
+                    return candidate
+                pending.extend(children.get(candidate["run_id"], []))
+            return None
+
         for run in runs:
             if run["status"] == "COMPLETED" and not run.get("final_answer"):
-                warnings.append({"run_id": run["run_id"], "code": "EMPTY_FINAL", "severity": "high"})
+                warnings.append({"run_id": run["run_id"], "code": "EMPTY_FINAL", "severity": "high", "resolution_status": "open", "explanation": "A completed run has no stored final answer."})
             if run.get("tool_calls", 0) and run.get("tool_failures", 0) / run["tool_calls"] > 0.5:
-                warnings.append({"run_id": run["run_id"], "code": "HIGH_TOOL_FAILURE_RATE", "severity": "medium"})
+                warnings.append({"run_id": run["run_id"], "code": "HIGH_TOOL_FAILURE_RATE", "severity": "medium", "resolution_status": "open", "explanation": "More than half of this run's attempted tool calls failed."})
             if run.get("total_tokens", 0) > 100_000:
-                warnings.append({"run_id": run["run_id"], "code": "ABNORMAL_TOKEN_USAGE", "severity": "medium"})
+                warnings.append({"run_id": run["run_id"], "code": "ABNORMAL_TOKEN_USAGE", "severity": "medium", "resolution_status": "open", "explanation": "The run used more than 100,000 tokens."})
             if run.get("execution_latency_ms", 0) > 300_000:
-                warnings.append({"run_id": run["run_id"], "code": "HIGH_LATENCY", "severity": "medium"})
+                warnings.append({"run_id": run["run_id"], "code": "HIGH_LATENCY", "severity": "medium", "resolution_status": "open", "explanation": "Execution latency exceeded five minutes."})
             if run.get("error_code") == "ENGINE_ERROR":
-                warnings.append({"run_id": run["run_id"], "code": "INSTRUMENTATION_FAILURE", "severity": "high"})
+                replacement = completed_descendant(run["run_id"])
+                warnings.append({
+                    "run_id": run["run_id"], "code": "INSTRUMENTATION_FAILURE", "severity": "high",
+                    "resolution_status": "resolved" if replacement else "open",
+                    "resolved_by_run_id": replacement["run_id"] if replacement else None,
+                    "explanation": (
+                        "Historical engine failure; a later immutable retry completed successfully."
+                        if replacement else "The engine failed before it could preserve complete observable evidence."
+                    ),
+                })
         return warnings
 
     def control_event_warnings(self, experiment_id: str) -> list[dict[str, Any]]:
@@ -116,6 +139,7 @@ class AnalysisEngine:
             "tool_call_rejected": ("DISALLOWED_TOOL_ATTEMPT", "medium"),
         }
         warnings, seen = [], set()
+        run_statuses = {run["run_id"]: run["status"] for run in self.db.list_runs(experiment_id)}
         for event in self.db.events(experiment_id):
             if event["event_type"] not in warning_types or not event.get("run_id"):
                 continue
@@ -127,5 +151,13 @@ class AnalysisEngine:
             warnings.append({
                 "run_id": event["run_id"], "code": code, "severity": severity,
                 "detail": event.get("metadata", {}),
+                "resolution_status": "recovered" if run_statuses.get(event["run_id"]) == "COMPLETED" else "open",
+                "explanation": (
+                    "The provider returned a nonconforming public plan; safe defaults were recorded and the run completed."
+                    if event["event_type"] == "plan_normalized" and run_statuses.get(event["run_id"]) == "COMPLETED"
+                    else "A non-allow-listed tool was rejected without execution; the model corrected and the run completed."
+                    if event["event_type"] == "tool_call_rejected" and run_statuses.get(event["run_id"]) == "COMPLETED"
+                    else "This control-layer deviation remains attached to an incomplete run."
+                ),
             })
         return warnings
