@@ -1,0 +1,42 @@
+{
+  "benchmark_version": "v2-fixture-1",
+  "validity": "fixture",
+  "tasks": [
+    {
+      "task_id": "fixture-exact-001", "task_version": "1.0", "task_type": "closed_book_factual",
+      "difficulty": "easy", "tool_requirement": "none", "allowed_tools": [],
+      "prompt": "Return exactly: HarnessShift", "expected_output_type": "text",
+      "grader_type": "exact_match", "ground_truth": {"answer": "HarnessShift"},
+      "constraints": [], "tags": ["engineering-smoke"], "source_snapshot": null
+    },
+    {
+      "task_id": "fixture-calc-001", "task_version": "1.0", "task_type": "external_data_numerical_reasoning",
+      "difficulty": "easy", "tool_requirement": "optional", "allowed_tools": ["calculator", "python"],
+      "prompt": "What is 17 multiplied by 23? Return only the number.", "expected_output_type": "number",
+      "grader_type": "numeric_tolerance", "ground_truth": {"answer": 391, "tolerance": 0},
+      "constraints": [], "tags": ["engineering-smoke"], "source_snapshot": null
+    },
+    {
+      "task_id": "fixture-classify-001", "task_version": "1.0", "task_type": "classification",
+      "difficulty": "easy", "tool_requirement": "none", "allowed_tools": [],
+      "prompt": "Classify the sentiment of 'The method worked perfectly.' Return positive or negative.", "expected_output_type": "label",
+      "grader_type": "classification", "ground_truth": {"answer": "positive"},
+      "constraints": [], "tags": ["engineering-smoke"], "source_snapshot": null
+    },
+    {
+      "task_id": "fixture-json-001", "task_version": "1.0", "task_type": "structured_extraction",
+      "difficulty": "easy", "tool_requirement": "none", "allowed_tools": [],
+      "prompt": "Return a JSON object with keys name and version for HarnessShift version 3.", "expected_output_type": "json",
+      "grader_type": "json_schema", "ground_truth": {"required": ["name", "version"]},
+      "constraints": [], "tags": ["engineering-smoke"], "source_snapshot": null
+    },
+    {
+      "task_id": "fixture-constraint-001", "task_version": "1.0", "task_type": "constraint_following",
+      "difficulty": "easy", "tool_requirement": "none", "allowed_tools": [],
+      "prompt": "Write a response containing the word bounded in at most 60 characters.", "expected_output_type": "text",
+      "grader_type": "constraint_checker", "ground_truth": {"required": ["bounded"]},
+      "constraints": [{"type": "max_length", "value": 60}], "tags": ["engineering-smoke"], "source_snapshot": null
+    }
+  ]
+}
+

@@ -1,0 +1,82 @@
+from __future__ import annotations
+
+import pytest
+
+from backend.domain import HarnessId
+from backend.harnesses import HarnessRuntime
+from backend.providers import MockProvider, ProviderAdapter, ProviderMessage
+from backend.scheduler import ProviderScheduler
+from backend.schemas import HarnessLimits, RateLimitConfig, ToolCall
+from backend.tools import ToolRegistry
+
+
+async def _run(harness: HarnessId, provider: ProviderAdapter | None = None):
+    events = []
+    evidence = []
+    runtime = HarnessRuntime(ToolRegistry())
+    result = await runtime.run(
+        harness_id=harness, provider=provider or MockProvider("openai"),
+        scheduler=ProviderScheduler({"openai": RateLimitConfig(max_concurrency=2, requests_per_minute=100)}),
+        provider_id="openai", model_id="mock", task={"prompt": "HarnessShift", "allowed_tools": ["calculator"]},
+        limits=HarnessLimits(max_tool_calls=2, max_iterations=2, max_output_tokens=100, max_total_tokens=1000, timeout_seconds=2),
+        temperature=0, seed=1,
+        event=lambda kind, status, metadata: _append_async(events, (kind, status, metadata)),
+        tool_evidence=lambda *args: evidence.append(args),
+    )
+    return result, events, evidence
+
+
+async def _append_async(collection, value):
+    collection.append(value)
+
+
+@pytest.mark.parametrize("harness", list(HarnessId))
+async def test_all_harnesses_terminate_with_final_answer(harness):
+    result, events, _ = await _run(harness)
+    assert result.final_answer
+    assert len(events) < 20
+
+
+async def test_h0_never_exposes_tools():
+    provider = MockProvider("openai")
+    result, _, _ = await _run(HarnessId.H0, provider)
+    assert result.tool_calls == 0
+    assert provider.calls == 1
+
+
+async def test_h2_records_structured_plan_and_h3_one_verification():
+    h2, _, _ = await _run(HarnessId.H2)
+    h3, events, _ = await _run(HarnessId.H3)
+    assert h2.operational_plan and "answer_strategy" in h2.operational_plan
+    assert h3.draft and h3.verification
+    assert sum(kind == "verification" for kind, _, _ in events) == 1
+
+
+class ToolLoopProvider(MockProvider):
+    async def generate(self, **kwargs):
+        return ProviderMessage(tool_calls=[ToolCall(id="calculator", arguments={"expression": "2+2"})], usage={})
+
+
+async def test_tool_limit_is_an_observation_not_an_infinite_loop():
+    with pytest.raises(Exception, match="Tool call limit exceeded"):
+        await _run(HarnessId.H1, ToolLoopProvider("openai"))
+
+
+class SlowProvider(MockProvider):
+    async def generate(self, **kwargs):
+        import asyncio
+        await asyncio.sleep(0.1)
+        return await super().generate(**kwargs)
+
+
+async def test_timeout_is_enforced():
+    runtime = HarnessRuntime(ToolRegistry())
+    async def event(*_): pass
+    with pytest.raises(TimeoutError):
+        await runtime.run(
+            harness_id=HarnessId.H0, provider=SlowProvider("openai"), scheduler=ProviderScheduler({"openai": RateLimitConfig()}),
+            provider_id="openai", model_id="mock", task={"prompt": "x", "allowed_tools": []},
+            limits=HarnessLimits(max_output_tokens=10, max_total_tokens=20, timeout_seconds=0.01),
+            temperature=0, seed=1, event=event, tool_evidence=lambda *_: None,
+        )
+

@@ -1,0 +1,2 @@
+ALTER TABLE runs ADD COLUMN reserved_cost_usd REAL NOT NULL DEFAULT 0;
+
