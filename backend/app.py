@@ -393,6 +393,40 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/experiments/{experiment_id}/retry-failed", status_code=202)
     async def retry_failed(experiment_id: str, _: RetryConfirmation) -> dict[str, Any]:
+        if settings.provider_mode == "disabled":
+            raise HTTPException(
+                409,
+                "Provider dispatch is disabled. Load the backend environment and restart before retrying failed runs.",
+            )
+        if settings.provider_mode == "live":
+            required_providers = {
+                row["provider"]
+                for row in db.fetch_all(
+                    """SELECT DISTINCT source.provider FROM runs AS source
+                    WHERE source.experiment_id=? AND (
+                        (source.retry_kind IS NOT NULL AND source.status='QUEUED')
+                        OR (
+                            source.status IN ('FAILED','TIMEOUT','MODEL_UNAVAILABLE')
+                            AND NOT EXISTS (
+                                SELECT 1 FROM runs AS child
+                                WHERE child.parent_run_id=source.run_id AND child.status!='CANCELLED'
+                            )
+                        )
+                    )""",
+                    (experiment_id,),
+                )
+            }
+            key_names = {"openai": "OPENAI_API_KEY", "openrouter": "OPENROUTER_API_KEY"}
+            missing = [
+                key_names[provider]
+                for provider in sorted(required_providers)
+                if provider in key_names and not os.getenv(key_names[provider])
+            ]
+            if missing:
+                raise HTTPException(
+                    409,
+                    f"Retry blocked because required provider keys are missing: {', '.join(missing)}",
+                )
         try:
             prepared = db.create_retry_runs(experiment_id)
         except KeyError as exc:

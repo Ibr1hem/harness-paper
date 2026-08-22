@@ -1,5 +1,5 @@
-import { render, screen } from "@testing-library/react";
-import { beforeEach, expect, test, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import App, { parseUsdPerMillion } from "../App";
 
 const eventSources: MockEventSource[] = [];
@@ -11,6 +11,7 @@ class MockEventSource {
 }
 
 beforeEach(() => {
+  location.hash = "";
   eventSources.length = 0;
   vi.stubGlobal("fetch", vi.fn(async (input: string) => {
     const body = input.endsWith("/experiments") ? [] : input.endsWith("/models") || input.endsWith("/tasks") ? [] : {};
@@ -18,6 +19,8 @@ beforeEach(() => {
   }));
   vi.stubGlobal("EventSource", MockEventSource);
 });
+
+afterEach(() => cleanup());
 
 test("does not open a live event stream for a completed experiment", async () => {
   const experiment = {
@@ -36,6 +39,29 @@ test("does not open a live event stream for a completed experiment", async () =>
   render(<App />);
   expect(await screen.findByRole("heading", { name: "Completed Pilot" })).toBeInTheDocument();
   expect(eventSources).toHaveLength(0);
+});
+
+test("keeps the live experiment stream open while navigating between sidebar pages", async () => {
+  const experiment = {
+    experiment_id: "EXP-RUNNING", name: "Running Retry", mode: "engineering_smoke",
+    status: "RUNNING", manifest_hash: "abc", manifest: { benchmark_version: "test" },
+    planned_runs: 1, run_counts: { FAILED: 1 }, actual_cost_usd: 0, created_at: new Date().toISOString(),
+  };
+  vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+    const body = input.endsWith("/experiments") ? [experiment]
+      : input.endsWith("/experiments/EXP-RUNNING") ? experiment
+      : input.endsWith("/runs") ? []
+      : input.endsWith("/analysis") ? { empty: true }
+      : input.endsWith("/models") || input.endsWith("/tasks") ? []
+      : {};
+    return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+  }));
+  const view = render(<App />);
+  expect(await screen.findByRole("heading", { name: "Running Retry" })).toBeInTheDocument();
+  expect(eventSources).toHaveLength(1);
+  fireEvent.click(within(view.container).getByRole("button", { name: "Quality Control" }));
+  expect(eventSources).toHaveLength(1);
+  expect(eventSources[0].close).not.toHaveBeenCalled();
 });
 
 test("shows the truthful empty state when there are no experiments", async () => {

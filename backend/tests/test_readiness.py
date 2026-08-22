@@ -206,6 +206,34 @@ def test_retry_endpoint_starts_once_and_keeps_original_progress_stable(tmp_path:
         assert duplicate.status_code == 409
 
 
+def test_retry_is_blocked_without_provider_dispatch_before_rows_are_created(tmp_path: Path):
+    app = create_app(Settings(tmp_path / "api.sqlite3", "disabled", (), tmp_path / "exports"))
+    with TestClient(app) as client:
+        model = client.get("/api/models").json()[0]
+        task = client.get("/api/tasks").json()[0]
+        created = client.post("/api/experiments", json={
+            "name": "blocked retry", "mode": "engineering_smoke",
+            "benchmark_version": task["benchmark_version"],
+            "selected_model_ids": [model["model_id"]], "selected_harnesses": ["H0"],
+            "selected_task_ids": [task["task_id"]],
+            "provider_limits": {model["provider"]: {"max_concurrency": 1}},
+            "budget": {"global_cap_usd": 1, "provider_caps_usd": {model["provider"]: 1}},
+        }).json()
+        experiment_id = created["experiment_id"]
+        client.post(f"/api/experiments/{experiment_id}/lock")
+        original = app.state.db.list_runs(experiment_id)[0]
+        app.state.db.update_run(original["run_id"], "FAILED", error_code="TEST")
+        app.state.db.set_experiment_status(experiment_id, "COMPLETED")
+
+        result = client.post(
+            f"/api/experiments/{experiment_id}/retry-failed",
+            json={"confirmation": "RETRY FAILED RUNS"},
+        )
+        assert result.status_code == 409
+        assert "Provider dispatch is disabled" in result.json()["detail"]
+        assert app.state.db.retry_summary(experiment_id)["total"] == 0
+
+
 def test_restart_reconciles_reservations_and_pauses(db, manifest):
     experiment = db.create_experiment({**manifest, "selected_harnesses": ["H0"]})
     db.lock_experiment(experiment["experiment_id"], {})

@@ -5,6 +5,28 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+def _load_environment_files(root: Path) -> None:
+    """Load project env files without overriding variables supplied by the parent process."""
+    protected = set(os.environ)
+    loaded: dict[str, str] = {}
+    for path in (root / ".env", root / "backend" / ".env"):
+        if not path.is_file():
+            continue
+        for raw_line in path.read_text(encoding="utf-8-sig").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.removeprefix("export ").strip()
+            if not key or not key.replace("_", "a").isalnum() or key[0].isdigit() or key in protected:
+                continue
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+                value = value[1:-1]
+            loaded[key] = value
+    os.environ.update(loaded)
+
+
 @dataclass(frozen=True)
 class Settings:
     database_path: Path
@@ -29,7 +51,9 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> Settings:
-        root = Path(__file__).resolve().parents[1]
+        default_root = Path(__file__).resolve().parents[1]
+        _load_environment_files(Path(os.getenv("HARNESSHIFT_ROOT", default_root)))
+        root = Path(os.getenv("HARNESSHIFT_ROOT", default_root))
         mode = os.getenv("HARNESSHIFT_PROVIDER_MODE", "disabled").lower()
         if mode not in {"disabled", "mock", "live"}:
             raise ValueError("HARNESSHIFT_PROVIDER_MODE must be disabled, mock, or live")

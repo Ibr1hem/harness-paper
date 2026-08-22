@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import httpx
@@ -35,6 +36,30 @@ def test_configuration_missing_configured_and_unsupported(monkeypatch, tmp_path:
     monkeypatch.setenv("SEARCH_PROVIDER", "brave")
     with pytest.raises(ValueError, match="SEARCH_PROVIDER"):
         Settings.from_env()
+
+
+def test_backend_env_overrides_root_env_without_overriding_parent_process(monkeypatch, tmp_path: Path):
+    backend = tmp_path / "backend"
+    backend.mkdir()
+    (tmp_path / ".env").write_text(
+        "HARNESSHIFT_PROVIDER_MODE=disabled\nOPENAI_API_KEY=\nOPENROUTER_API_KEY=\n",
+        encoding="utf-8",
+    )
+    (backend / ".env").write_text(
+        "HARNESSHIFT_PROVIDER_MODE=live\nOPENAI_API_KEY=backend-openai\nOPENROUTER_API_KEY=backend-openrouter\n",
+        encoding="utf-8",
+    )
+    for key in ("HARNESSHIFT_PROVIDER_MODE", "OPENAI_API_KEY", "OPENROUTER_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("HARNESSHIFT_ROOT", str(tmp_path))
+
+    assert Settings.from_env().provider_mode == "live"
+    assert os.getenv("OPENAI_API_KEY") == "backend-openai"
+    assert os.getenv("OPENROUTER_API_KEY") == "backend-openrouter"
+
+    monkeypatch.setenv("OPENAI_API_KEY", "parent-openai")
+    Settings.from_env()
+    assert os.getenv("OPENAI_API_KEY") == "parent-openai"
 
 
 def test_valid_json_is_bounded_deduplicated_and_prefers_https():
