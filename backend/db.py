@@ -128,12 +128,15 @@ class Database:
             for model in FROZEN_MODELS:
                 connection.execute(
                     """INSERT INTO models(model_id,provider,display_name,family,generation,
-                    input_price_per_1m,output_price_per_1m,tool_support,context_limit,enabled,notes,updated_at)
-                    VALUES (?,?,?,?,?,?,?,?,?,1,'',?) ON CONFLICT(model_id) DO NOTHING""",
+                    input_price_per_1m,output_price_per_1m,tool_support,context_limit,enabled,notes,updated_at,
+                    price_currency,price_source,price_effective_date,price_verified_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,1,?,?,?,?,?,?) ON CONFLICT(model_id) DO NOTHING""",
                     (
                         model["model_id"], model["provider"], model["display_name"],
-                        model["family"], model["generation"], None, None,
-                        int(model["tool_support"]), model["context_limit"], utcnow(),
+                        model["family"], model["generation"], model["input_price_per_1m"],
+                        model["output_price_per_1m"], int(model["tool_support"]), model["context_limit"],
+                        model["notes"], utcnow(), model["price_currency"], model["price_source"],
+                        model["price_effective_date"], model["price_verified_at"],
                     ),
                 )
 
