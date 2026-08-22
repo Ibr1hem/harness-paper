@@ -45,12 +45,19 @@ export default function App() {
 
   useEffect(() => { void refresh(); }, [refresh]);
   useEffect(() => {
-    if (!activeId) return;
+    if (!activeId || active?.status !== "RUNNING") return;
+    let refreshTimer: number | undefined;
+    const scheduleRefresh = () => {
+      if (refreshTimer !== undefined) window.clearTimeout(refreshTimer);
+      refreshTimer = window.setTimeout(() => void refresh(), 250);
+    };
     const source = new EventSource(`/api/experiments/${activeId}/events`);
-    source.onmessage = () => void refresh();
-    ["run_state", "run_complete", "rate_limit", "experiment_completed"].forEach(name => source.addEventListener(name, () => void refresh()));
-    return () => source.close();
-  }, [activeId, refresh]);
+    ["run_state", "run_complete", "rate_limit", "experiment_completed"].forEach(name => source.addEventListener(name, scheduleRefresh));
+    return () => {
+      source.close();
+      if (refreshTimer !== undefined) window.clearTimeout(refreshTimer);
+    };
+  }, [activeId, active?.status, refresh]);
   const go = (next: Page) => { location.hash = next; setPage(next); };
   if (loading) return <div className="splash">Loading research console…</div>;
 

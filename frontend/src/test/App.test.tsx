@@ -2,12 +2,40 @@ import { render, screen } from "@testing-library/react";
 import { beforeEach, expect, test, vi } from "vitest";
 import App from "../App";
 
+const eventSources: MockEventSource[] = [];
+
+class MockEventSource {
+  close = vi.fn();
+  addEventListener = vi.fn();
+  constructor(public url: string) { eventSources.push(this); }
+}
+
 beforeEach(() => {
+  eventSources.length = 0;
   vi.stubGlobal("fetch", vi.fn(async (input: string) => {
     const body = input.endsWith("/experiments") ? [] : input.endsWith("/models") || input.endsWith("/tasks") ? [] : {};
     return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
   }));
-  vi.stubGlobal("EventSource", class { close() {} addEventListener() {} });
+  vi.stubGlobal("EventSource", MockEventSource);
+});
+
+test("does not open a live event stream for a completed experiment", async () => {
+  const experiment = {
+    experiment_id: "EXP-COMPLETED", name: "Completed Pilot", mode: "engineering_smoke",
+    status: "COMPLETED", manifest_hash: "abc", manifest: { benchmark_version: "test" },
+    planned_runs: 1, run_counts: { COMPLETED: 1 }, actual_cost_usd: 0, created_at: new Date().toISOString(),
+  };
+  vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+    const body = input.endsWith("/experiments") ? [experiment]
+      : input.endsWith("/experiments/EXP-COMPLETED") ? experiment
+      : input.endsWith("/runs") ? []
+      : input.endsWith("/analysis") ? { empty: true }
+      : {};
+    return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+  }));
+  render(<App />);
+  expect(await screen.findByRole("heading", { name: "Completed Pilot" })).toBeInTheDocument();
+  expect(eventSources).toHaveLength(0);
 });
 
 test("shows the truthful empty state when there are no experiments", async () => {
@@ -15,4 +43,3 @@ test("shows the truthful empty state when there are no experiments", async () =>
   expect(await screen.findByText("No experiment configured yet.")).toBeInTheDocument();
   expect(screen.queryByText(/58.5%/)).not.toBeInTheDocument();
 });
-
