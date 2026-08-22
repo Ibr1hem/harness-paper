@@ -50,6 +50,22 @@ def test_429_error_normalization_and_retry_after():
     assert error.rate_limited and error.retryable and error.retry_after == 2.5
 
 
+def test_headerless_429_has_actionable_safe_metadata():
+    request = httpx.Request("POST", "https://provider.test")
+    response = httpx.Response(
+        429, headers={"x-request-id": "request-safe"},
+        json={"error": {"message": "Provider returned error", "metadata": {"provider_name": "upstream"}}},
+        request=request,
+    )
+    error = provider_error(response)
+    assert error.message == "Provider capacity remained rate-limited and supplied no reset time"
+    assert error.retry_after is None
+    assert error.metadata == {
+        "http_status": 429, "request_id": "request-safe",
+        "retry_after_seconds": None, "upstream_provider": "upstream",
+    }
+
+
 async def test_missing_openai_key_is_actionable(monkeypatch):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     result = await OpenAIProviderAdapter("https://api.openai.com/v1").health(["exact"])

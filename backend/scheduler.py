@@ -32,6 +32,7 @@ class ProviderScheduler:
             provider: asyncio.Semaphore(config.max_concurrency) for provider, config in configs.items()
         }
         self.model_semaphores: dict[tuple[str, str], asyncio.Semaphore] = {}
+        self.provider_cooldown_until: dict[str, float] = defaultdict(float)
         self.lock = asyncio.Lock()
         self.jitter = jitter or random.random
 
@@ -39,7 +40,11 @@ class ProviderScheduler:
         return {
             provider: {
                 "active": sum(window.active for (item_provider, _), window in self.windows.items() if item_provider == provider),
-                "cooldown_seconds_remaining": max(0, max((window.cooldown_until - time.monotonic() for (item_provider, _), window in self.windows.items() if item_provider == provider), default=0)),
+                "cooldown_seconds_remaining": max(
+                    0,
+                    self.provider_cooldown_until[provider] - time.monotonic(),
+                    max((window.cooldown_until - time.monotonic() for (item_provider, _), window in self.windows.items() if item_provider == provider), default=0),
+                ),
                 "configured_concurrency": config.max_concurrency,
             }
             for provider, config in self.configs.items()
@@ -68,21 +73,36 @@ class ProviderScheduler:
                     return result, provider_wait_ms
                 except ProviderError as exc:
                     if not exc.retryable or attempt >= config.max_retries:
+                        if exc.rate_limited:
+                            await event("rate_limit_exhausted", {
+                                "attempts": attempt + 1, "code": exc.code, "message": exc.message,
+                                "retry_after_seconds": exc.retry_after,
+                            })
                         raise
                     if exc.rate_limited:
-                        await event("rate_limit", {"attempt": attempt + 1, "code": exc.code})
+                        await event("rate_limit", {
+                            "attempt": attempt + 1, "code": exc.code, "message": exc.message,
+                            "retry_after_seconds": exc.retry_after,
+                        })
                     delay = exc.retry_after
+                    delay_source = "retry_after"
                     if delay is None:
+                        backoff_base = max(config.backoff_base_seconds, 5 if exc.rate_limited else 0)
                         delay = min(
-                            config.backoff_base_seconds * (2**attempt), config.backoff_max_seconds
+                            backoff_base * (2**attempt), config.backoff_max_seconds
                         ) + self.jitter()
-                    self.windows[key].cooldown_until = max(
-                        self.windows[key].cooldown_until,
-                        time.monotonic() + max(delay, config.cooldown_seconds if exc.rate_limited else 0),
-                    )
-                    await event("retry", {"attempt": attempt + 1, "delay_seconds": delay, "code": exc.code})
-                    await asyncio.sleep(delay)
-                    provider_wait_ms += delay * 1000
+                        delay_source = "bounded_exponential_backoff"
+                    effective_delay = max(delay, config.cooldown_seconds if exc.rate_limited else 0)
+                    cooldown_until = time.monotonic() + effective_delay
+                    self.windows[key].cooldown_until = max(self.windows[key].cooldown_until, cooldown_until)
+                    if exc.rate_limited:
+                        self.provider_cooldown_until[provider] = max(self.provider_cooldown_until[provider], cooldown_until)
+                    await event("retry", {
+                        "attempt": attempt + 1, "delay_seconds": effective_delay,
+                        "delay_source": delay_source, "code": exc.code,
+                    })
+                    await asyncio.sleep(effective_delay)
+                    provider_wait_ms += effective_delay * 1000
                 finally:
                     self.windows[key].active -= 1
         raise RuntimeError("unreachable")
@@ -100,7 +120,10 @@ class ProviderScheduler:
                     window.request_times.popleft()
                 while window.token_events and window.token_events[0][0] <= now - 60:
                     window.token_events.popleft()
-                waits = [max(0, window.cooldown_until - now)]
+                waits = [
+                    max(0, window.cooldown_until - now),
+                    max(0, self.provider_cooldown_until[key[0]] - now),
+                ]
                 if config.requests_per_second and window.request_times:
                     recent = [stamp for stamp in window.request_times if stamp > now - 1]
                     if len(recent) >= config.requests_per_second:
@@ -117,4 +140,3 @@ class ProviderScheduler:
                 await event("provider_wait", {"wait_seconds": wait_for, "provider": key[0], "model_id": key[1]})
                 notified = True
             await asyncio.sleep(min(wait_for, 1))
-

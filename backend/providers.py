@@ -4,6 +4,8 @@ import abc
 import json
 import os
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -19,6 +21,7 @@ class ProviderError(Exception):
     rate_limited: bool = False
     retry_after: float | None = None
     permanent: bool = False
+    metadata: dict[str, Any] | None = None
 
     def __str__(self) -> str:
         return self.message
@@ -29,17 +32,31 @@ def provider_error(response: httpx.Response) -> ProviderError:
     try:
         retry_after = float(value) if value else None
     except ValueError:
-        retry_after = None
+        try:
+            parsed = parsedate_to_datetime(value) if value else None
+            retry_after = max(0, (parsed - datetime.now(UTC)).total_seconds()) if parsed else None
+        except (TypeError, ValueError):
+            retry_after = None
     try:
-        detail = response.json().get("error", {}).get("message", "")
-    except (ValueError, AttributeError):
-        detail = ""
+        error = response.json().get("error", {})
+        detail = error.get("message", "") if isinstance(error, dict) else str(error)
+        error_metadata = error.get("metadata", {}) if isinstance(error, dict) else {}
+    except (ValueError, AttributeError, TypeError):
+        detail, error_metadata = "", {}
     status = response.status_code
     codes = {401: "AUTHENTICATION_FAILED", 403: "AUTHORIZATION_FAILED", 404: "MODEL_UNAVAILABLE", 429: "RATE_LIMITED"}
+    if status == 429 and (not detail or detail == "Provider returned error"):
+        detail = "Provider capacity remained rate-limited and supplied no reset time"
+    safe_metadata = {
+        "http_status": status,
+        "request_id": response.headers.get("x-request-id"),
+        "retry_after_seconds": retry_after,
+        "upstream_provider": error_metadata.get("provider_name") if isinstance(error_metadata, dict) else None,
+    }
     return ProviderError(
         detail or f"Provider returned HTTP {status}", codes.get(status, f"HTTP_{status}"),
         retryable=status in {429, 502, 503, 504}, rate_limited=status == 429,
-        retry_after=retry_after, permanent=status in {400, 401, 403, 404},
+        retry_after=retry_after, permanent=status in {400, 401, 403, 404}, metadata=safe_metadata,
     )
 
 
