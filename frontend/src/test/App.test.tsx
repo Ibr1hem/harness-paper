@@ -1,6 +1,6 @@
 import { render, screen } from "@testing-library/react";
 import { beforeEach, expect, test, vi } from "vitest";
-import App from "../App";
+import App, { parseUsdPerMillion } from "../App";
 
 const eventSources: MockEventSource[] = [];
 
@@ -42,4 +42,14 @@ test("shows the truthful empty state when there are no experiments", async () =>
   render(<App />);
   expect(await screen.findByText("No experiment configured yet.")).toBeInTheDocument();
   expect(screen.queryByText(/58.5%/)).not.toBeInTheDocument();
+});
+
+test.each([
+  ["2", 2], ["2.00", 2], ["$2", 2], ["2$", 2], ["0.125", 0.125],
+])("parses clear USD-per-million price format %s", (value, expected) => {
+  expect(parseUsdPerMillion(value)).toBe(expected);
+});
+
+test.each(["", "$", "two", "2 USD", "-1", "1,000"])("rejects ambiguous price format %s", value => {
+  expect(parseUsdPerMillion(value)).toBeNull();
 });

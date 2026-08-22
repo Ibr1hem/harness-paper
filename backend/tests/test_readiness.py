@@ -165,6 +165,47 @@ def test_required_missing_tool_and_budget_block_preflight(tmp_path: Path):
         assert not checks[f"budget:{model['provider']}"]["ok"]
 
 
+def test_retry_endpoint_starts_once_and_keeps_original_progress_stable(tmp_path: Path):
+    app = create_app(Settings(tmp_path / "api.sqlite3", "mock", (), tmp_path / "exports"))
+    with TestClient(app) as client:
+        model = client.get("/api/models").json()[0]
+        task = client.get("/api/tasks").json()[0]
+        created = client.post("/api/experiments", json={
+            "name": "retry", "mode": "engineering_smoke",
+            "benchmark_version": task["benchmark_version"],
+            "selected_model_ids": [model["model_id"]], "selected_harnesses": ["H0"],
+            "selected_task_ids": [task["task_id"]],
+            "provider_limits": {model["provider"]: {"max_concurrency": 1}},
+            "budget": {"global_cap_usd": 1, "provider_caps_usd": {model["provider"]: 1}},
+        }).json()
+        experiment_id = created["experiment_id"]
+        client.post(f"/api/experiments/{experiment_id}/lock")
+        original = app.state.db.list_runs(experiment_id)[0]
+        app.state.db.update_run(original["run_id"], "FAILED", error_code="TEST")
+        app.state.db.set_experiment_status(experiment_id, "COMPLETED")
+        started = []
+        def start(retry_experiment_id):
+            started.append(retry_experiment_id)
+            app.state.db.set_experiment_status(retry_experiment_id, "RUNNING")
+        app.state.engine.start = start
+        result = client.post(
+            f"/api/experiments/{experiment_id}/retry-failed",
+            json={"confirmation": "RETRY FAILED RUNS"},
+        )
+        assert result.status_code == 202
+        assert result.json() == {"created": 1, "queued": 1, "deduplicated": 0, "status": "RUNNING"}
+        assert started == [experiment_id]
+        detail = client.get(f"/api/experiments/{experiment_id}").json()
+        assert detail["planned_runs"] == 1
+        assert detail["run_counts"] == {"FAILED": 1}
+        assert detail["retry_summary"]["queued"] == 1
+        duplicate = client.post(
+            f"/api/experiments/{experiment_id}/retry-failed",
+            json={"confirmation": "RETRY FAILED RUNS"},
+        )
+        assert duplicate.status_code == 409
+
+
 def test_restart_reconciles_reservations_and_pauses(db, manifest):
     experiment = db.create_experiment({**manifest, "selected_harnesses": ["H0"]})
     db.lock_experiment(experiment["experiment_id"], {})

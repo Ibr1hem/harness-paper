@@ -284,10 +284,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(404, "Experiment not found")
         runs = db.list_runs(experiment_id)
         counts: dict[str, int] = {}
-        for run in runs:
+        for run in (item for item in runs if item.get("parent_run_id") is None):
             counts[run["status"]] = counts.get(run["status"], 0) + 1
         result["run_counts"] = counts
-        result["planned_runs"] = len(runs) or len(result["manifest"]["selected_model_ids"]) * len(result["manifest"]["selected_harnesses"]) * len(result["manifest"]["selected_task_ids"]) * result["manifest"]["repetitions"]
+        result["planned_runs"] = len(result["manifest"]["selected_model_ids"]) * len(result["manifest"]["selected_harnesses"]) * len(result["manifest"]["selected_task_ids"]) * result["manifest"]["repetitions"]
+        result["retry_summary"] = db.retry_summary(experiment_id)
         return result
 
     @app.post("/api/experiments/{experiment_id}/lock")
@@ -390,9 +391,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         engine.stop(experiment_id)
         return {"status": "STOPPED"}
 
-    @app.post("/api/experiments/{experiment_id}/retry-failed", status_code=201)
-    def retry_failed(experiment_id: str, _: RetryConfirmation) -> dict[str, int]:
-        return {"created": db.create_retry_runs(experiment_id)}
+    @app.post("/api/experiments/{experiment_id}/retry-failed", status_code=202)
+    async def retry_failed(experiment_id: str, _: RetryConfirmation) -> dict[str, Any]:
+        try:
+            prepared = db.create_retry_runs(experiment_id)
+        except KeyError as exc:
+            raise HTTPException(404, "Experiment not found") from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if prepared["queued"] == 0:
+            raise HTTPException(409, "No failed runs are eligible for retry")
+        engine.start(experiment_id)
+        return {**prepared, "status": "RUNNING"}
 
     @app.get("/api/experiments/{experiment_id}/runs")
     def runs(experiment_id: str, status: str | None = None) -> list[dict[str, Any]]:

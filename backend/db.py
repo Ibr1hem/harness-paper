@@ -304,11 +304,82 @@ class Database:
                 event_metadata, "TOOL_EXECUTION",
             )
 
-    def create_retry_runs(self, experiment_id: str) -> int:
+    def retry_summary(self, experiment_id: str) -> dict[str, Any]:
+        rows = self.fetch_all(
+            "SELECT status,COUNT(*) AS count FROM runs WHERE experiment_id=? AND retry_kind IS NOT NULL GROUP BY status",
+            (experiment_id,),
+        )
+        counts = {row["status"]: row["count"] for row in rows}
+        retryable = self.fetch_one(
+            """SELECT COUNT(*) AS count FROM runs AS source
+            WHERE source.experiment_id=? AND source.status IN ('FAILED','TIMEOUT','MODEL_UNAVAILABLE')
+            AND NOT EXISTS (
+                SELECT 1 FROM runs AS child
+                WHERE child.parent_run_id=source.run_id AND child.status!='CANCELLED'
+            )""",
+            (experiment_id,),
+        )
+        terminal = {
+            "COMPLETED", "FAILED", "TIMEOUT", "BUDGET_BLOCKED", "MODEL_UNAVAILABLE",
+            "CANCELLED", "INVALID_CONFIG",
+        }
+        return {
+            "counts": counts,
+            "total": sum(counts.values()),
+            "queued": counts.get("QUEUED", 0),
+            "in_progress": sum(count for status, count in counts.items() if status not in terminal),
+            "retryable_failures": retryable["count"] if retryable else 0,
+        }
+
+    def create_retry_runs(self, experiment_id: str) -> dict[str, int]:
         with self.transaction() as connection:
+            experiment = connection.execute(
+                "SELECT status FROM experiments WHERE experiment_id=?", (experiment_id,),
+            ).fetchone()
+            if not experiment:
+                raise KeyError(experiment_id)
+            if experiment["status"] not in {ExperimentStatus.COMPLETED, ExperimentStatus.STOPPED}:
+                raise ValueError("Retry Failed is available only after the experiment has completed or stopped")
+
+            queued = connection.execute(
+                """SELECT run_id,parent_run_id FROM runs
+                WHERE experiment_id=? AND retry_kind IS NOT NULL AND status='QUEUED'
+                ORDER BY execution_order""",
+                (experiment_id,),
+            ).fetchall()
+            retained_parents: set[str] = set()
+            retained = deduplicated = 0
+            for row in queued:
+                parent_id = row["parent_run_id"]
+                if parent_id not in retained_parents:
+                    retained_parents.add(parent_id)
+                    retained += 1
+                    continue
+                now = utcnow()
+                connection.execute(
+                    """UPDATE runs SET status='CANCELLED',failure_type='configuration',
+                    error_code='DUPLICATE_RETRY_SUPERSEDED',
+                    error_message='Duplicate queued retry was superseded before dispatch',completed_at=?
+                    WHERE run_id=?""",
+                    (now, row["run_id"]),
+                )
+                self._event(
+                    connection, experiment_id, row["run_id"], "run_state", "CANCELLED",
+                    {"reason": "duplicate_retry_superseded"},
+                )
+                deduplicated += 1
+            if retained:
+                return {"created": 0, "queued": retained, "deduplicated": deduplicated}
+
             failed = connection.execute(
-                """SELECT * FROM runs WHERE experiment_id=? AND status IN
-                ('FAILED','TIMEOUT','MODEL_UNAVAILABLE') ORDER BY execution_order""", (experiment_id,)
+                """SELECT source.* FROM runs AS source
+                WHERE source.experiment_id=? AND source.status IN ('FAILED','TIMEOUT','MODEL_UNAVAILABLE')
+                AND NOT EXISTS (
+                    SELECT 1 FROM runs AS child
+                    WHERE child.parent_run_id=source.run_id AND child.status!='CANCELLED'
+                )
+                ORDER BY source.execution_order""",
+                (experiment_id,),
             ).fetchall()
             max_order = connection.execute(
                 "SELECT COALESCE(MAX(execution_order),-1) AS value FROM runs WHERE experiment_id=?",
@@ -318,14 +389,15 @@ class Database:
                 run_id = f"RUN-{uuid.uuid4().hex}"
                 connection.execute(
                     """INSERT INTO runs(run_id,experiment_id,model_id,provider,harness_id,task_id,
-                    repetition,execution_order,status,parent_run_id,retry_kind,normalized_input_json,created_at)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    repetition,execution_order,status,parent_run_id,retry_kind,attempt,normalized_input_json,created_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (run_id, experiment_id, source["model_id"], source["provider"], source["harness_id"],
                      source["task_id"], source["repetition"], max_order + offset, RunStatus.QUEUED,
-                     source["run_id"], "experimental_retry", source["normalized_input_json"], utcnow()),
+                     source["run_id"], "experimental_retry", source["attempt"] + 1,
+                     source["normalized_input_json"], utcnow()),
                 )
                 self._event(connection, experiment_id, run_id, "run_queued", "QUEUED", {"parent_run_id": source["run_id"]})
-            return len(failed)
+            return {"created": len(failed), "queued": len(failed), "deduplicated": 0}
 
 
     def set_experiment_status(self, experiment_id: str, status: str) -> None:
