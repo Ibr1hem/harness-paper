@@ -92,6 +92,27 @@ def _snapshot(db: Database, manifest: dict[str, Any], search_metadata: dict[str,
     }
 
 
+def _cost_tracking(manifest: dict[str, Any]) -> dict[str, Any]:
+    pricing = manifest.get("reproducibility", {}).get("pricing_snapshot", {})
+    missing = [
+        model_id
+        for model_id in manifest.get("selected_model_ids", [])
+        if pricing.get(model_id, {}).get("input_price_per_1m") is None
+        or pricing.get(model_id, {}).get("output_price_per_1m") is None
+    ]
+    return {
+        "complete": not missing,
+        "status": "tracked" if not missing else "not_tracked",
+        "currency": "USD",
+        "missing_model_ids": missing,
+        "message": (
+            "Costs use the pricing snapshot frozen when the experiment was locked."
+            if not missing
+            else "Pricing was missing when the experiment was locked. Provider billing may still have occurred."
+        ),
+    }
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
     db = Database(settings.database_path)
@@ -289,6 +310,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         result["run_counts"] = counts
         result["planned_runs"] = len(result["manifest"]["selected_model_ids"]) * len(result["manifest"]["selected_harnesses"]) * len(result["manifest"]["selected_task_ids"]) * result["manifest"]["repetitions"]
         result["retry_summary"] = db.retry_summary(experiment_id)
+        result["cost_tracking"] = _cost_tracking(result["manifest"])
         return result
 
     @app.post("/api/experiments/{experiment_id}/lock")
@@ -348,7 +370,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 model_pricing.get("input_price_per_1m") is None
                 or model_pricing.get("output_price_per_1m") is None
             ):
-                checks.append({"section": "Research configuration", "id": f"pricing:{model['model_id']}", "ok": bool(manifest.get("pricing_acknowledged")), "message": "Unverified pricing explicitly acknowledged" if manifest.get("pricing_acknowledged") else "Pricing is unverified; explicit acknowledgment was not recorded before lock"})
+                checks.append({"section": "Research configuration", "id": f"pricing:{model['model_id']}", "ok": bool(manifest.get("pricing_acknowledged")), "message": "Missing frozen pricing acknowledged; experiment cost will be reported as not tracked" if manifest.get("pricing_acknowledged") else "Pricing is unverified; explicit acknowledgment was not recorded before lock"})
         if settings.provider_mode == "disabled":
             checks.append({"section": "Providers", "id": "providers", "ok": False, "message": "Provider dispatch is disabled. Set HARNESSHIFT_PROVIDER_MODE=live and restart."})
         else:

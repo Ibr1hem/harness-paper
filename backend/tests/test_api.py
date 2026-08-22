@@ -26,6 +26,9 @@ def test_critical_create_lock_preflight_flow(tmp_path: Path):
         assert created.status_code == 201
         experiment_id = created.json()["experiment_id"]
         assert client.post(f"/api/experiments/{experiment_id}/lock").status_code == 200
+        cost_tracking = client.get(f"/api/experiments/{experiment_id}").json()["cost_tracking"]
+        assert not cost_tracking["complete"]
+        assert cost_tracking["missing_model_ids"] == [models[0]["model_id"]]
         preflight = client.post(f"/api/experiments/{experiment_id}/preflight")
         assert preflight.status_code == 200 and preflight.json()["ready"]
         start = client.post(f"/api/experiments/{experiment_id}/start", json={"confirmation": "START EXPERIMENT", "preflight_id": preflight.json()["preflight_id"]})
@@ -38,4 +41,3 @@ def test_start_requires_exact_confirmation(tmp_path: Path):
     with TestClient(app) as client:
         response = client.post("/api/experiments/nope/start", json={"confirmation": "yes", "preflight_id": "x"})
         assert response.status_code == 422
-

@@ -26,6 +26,7 @@ test("does not open a live event stream for a completed experiment", async () =>
   const experiment = {
     experiment_id: "EXP-COMPLETED", name: "Completed Pilot", mode: "engineering_smoke",
     status: "COMPLETED", manifest_hash: "abc", manifest: { benchmark_version: "test" },
+    cost_tracking: { complete: false, status: "not_tracked", currency: "USD", missing_model_ids: ["model"], message: "Pricing was missing when locked." },
     planned_runs: 1, run_counts: { COMPLETED: 1 }, actual_cost_usd: 0, created_at: new Date().toISOString(),
   };
   vi.stubGlobal("fetch", vi.fn(async (input: string) => {
@@ -38,6 +39,7 @@ test("does not open a live event stream for a completed experiment", async () =>
   }));
   render(<App />);
   expect(await screen.findByRole("heading", { name: "Completed Pilot" })).toBeInTheDocument();
+  expect(screen.getByText("Not tracked")).toBeInTheDocument();
   expect(eventSources).toHaveLength(0);
 });
 
@@ -65,9 +67,13 @@ test("keeps the live experiment stream open while navigating between sidebar pag
 });
 
 test("shows the truthful empty state when there are no experiments", async () => {
-  render(<App />);
+  const view = render(<App />);
   expect(await screen.findByText("No experiment configured yet.")).toBeInTheDocument();
   expect(screen.queryByText(/58.5%/)).not.toBeInTheDocument();
+  fireEvent.click(within(view.container).getByRole("button", { name: "Harnesses" }));
+  expect(screen.getByRole("heading", { name: "Four bounded harness conditions" })).toBeInTheDocument();
+  expect(screen.getByText(/there is no H4/i)).toBeInTheDocument();
+  expect(screen.getByText(/needs_external_information/)).toBeInTheDocument();
 });
 
 test.each([
