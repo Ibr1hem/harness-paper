@@ -35,6 +35,60 @@ def parse_structured_response(value: str) -> Any:
         raise direct_error
 
 
+def normalize_operational_plan(value: Any, allowed_tools: list[str]) -> tuple[dict[str, Any], list[str]]:
+    """Normalize public plan data without ever broadening the task's tool allow-list."""
+    warnings: list[str] = []
+    plan = value
+    if isinstance(plan, dict):
+        for wrapper in ("OPERATIONAL_PLAN_JSON", "operational_plan", "plan"):
+            if isinstance(plan.get(wrapper), dict):
+                plan = plan[wrapper]
+                warnings.append(f"unwrapped_{wrapper.lower()}")
+                break
+    if isinstance(plan, list) and len(plan) == 1 and isinstance(plan[0], dict):
+        plan = plan[0]
+        warnings.append("unwrapped_single_item_array")
+    if not isinstance(plan, dict):
+        warnings.append(f"replaced_{type(plan).__name__}_with_safe_plan")
+        plan = {}
+
+    information = plan.get("information_needed")
+    if not isinstance(information, list):
+        information = []
+        warnings.append("defaulted_information_needed")
+    else:
+        normalized_information = [item.strip() for item in information if isinstance(item, str) and item.strip()]
+        if normalized_information != information:
+            warnings.append("normalized_information_needed")
+        information = normalized_information
+
+    planned = plan.get("planned_tools")
+    if not isinstance(planned, list):
+        planned = []
+        warnings.append("defaulted_planned_tools")
+    else:
+        normalized_tools = list(dict.fromkeys(item for item in planned if isinstance(item, str) and item in allowed_tools))
+        if normalized_tools != planned:
+            warnings.append("removed_unknown_or_disallowed_planned_tools")
+        planned = normalized_tools
+
+    needs_external = plan.get("needs_external_information")
+    if not isinstance(needs_external, bool):
+        needs_external = bool(information or planned)
+        warnings.append("defaulted_needs_external_information")
+    strategy = plan.get("answer_strategy")
+    if not isinstance(strategy, str) or not strategy.strip():
+        strategy = "Answer the task directly and obey its requested output format."
+        warnings.append("defaulted_answer_strategy")
+
+    return {
+        "needs_external_information": needs_external,
+        "information_needed": information,
+        "planned_tools": planned,
+        "answer_strategy": strategy.strip(),
+    }, warnings
+
+
 @dataclass
 class RuntimeResult:
     final_answer: str
@@ -80,9 +134,15 @@ class HarnessRuntime:
         result.provider_wait_ms += wait_ms
         for key in result.usage:
             result.usage[key] += message.usage.get(key, 0)
+        result.provider_metadata.append(message.provider_metadata)
+        await event("model_response", None, {
+            "final_answer": message.final_answer,
+            "tool_calls": [call.model_dump(mode="json") for call in message.tool_calls],
+            "usage": message.usage,
+            "provider_metadata": message.provider_metadata,
+        })
         if result.usage["total_tokens"] > limits.max_total_tokens:
             raise ProviderError("Run exceeded max_total_tokens", "TOKEN_LIMIT_EXCEEDED")
-        result.provider_metadata.append(message.provider_metadata)
         return message
 
     async def _h0(self, provider: ProviderAdapter, scheduler: ProviderScheduler, provider_id: str, model_id: str, task: dict[str, Any], limits: HarnessLimits, temperature: float, seed: int, event: EventCallback) -> RuntimeResult:
@@ -100,7 +160,11 @@ class HarnessRuntime:
     async def _tool_loop(self, provider: ProviderAdapter, scheduler: ProviderScheduler, provider_id: str, model_id: str, task: dict[str, Any], limits: HarnessLimits, temperature: float, seed: int, event: EventCallback, tool_evidence: ToolEvidenceCallback, initial_messages: list[dict[str, str]] | None = None, result: RuntimeResult | None = None) -> RuntimeResult:
         result = result or RuntimeResult(final_answer="")
         allowed = task.get("allowed_tools", [])
-        messages = initial_messages or [{"role": "user", "content": f"Use available read-only tools only when useful, then provide a final answer.\nTASK: {task['prompt']}"}]
+        tool_instruction = (
+            f"The only allowed tool names are: {', '.join(allowed)}. Do not invent aliases or other tool names."
+            if allowed else "No tools are available or allowed. Do not call a tool."
+        )
+        messages = initial_messages or [{"role": "user", "content": f"Use allowed read-only tools only when useful, then provide a final answer. {tool_instruction}\nTASK: {task['prompt']}"}]
         schemas = self.tools.schemas(allowed)
         for iteration in range(limits.max_iterations):
             message = await self._call(result, provider, scheduler, provider_id, model_id, messages, limits, temperature, seed + iteration, event, schemas)
@@ -114,7 +178,18 @@ class HarnessRuntime:
                 if result.tool_calls >= limits.max_tool_calls:
                     raise ProviderError("Tool call limit exceeded", "TOOL_LIMIT_EXCEEDED")
                 if call.id not in allowed:
-                    raise ProviderError(f"Tool {call.id} is not allowed for this task", "DISALLOWED_TOOL")
+                    result.tool_calls += 1
+                    result.tool_failures += 1
+                    error = {
+                        "code": "DISALLOWED_TOOL", "message": f"Tool {call.id} is not allowed for this task",
+                        "infrastructure": False, "retryable": False, "rate_limited": False,
+                    }
+                    call_id = call.call_id or f"call_{result.tool_calls}"
+                    await event("tool_call_rejected", "TOOL_EXECUTION", {"tool_id": call.id, "iteration": iteration, "allowed_tools": allowed})
+                    tool_evidence(call.id, call.arguments, None, error, 0)
+                    messages.append({"type": "function_call", "call_id": call_id, "name": call.id, "arguments": json.dumps(call.arguments)})
+                    messages.append({"type": "function_call_output", "call_id": call_id, "output": json.dumps({"error": error, "instruction": "Do not call this tool. Answer directly or use an exact allowed tool name."})})
+                    continue
                 if call.id == "page_retrieval" and result.pages_retrieved >= limits.max_pages_per_run:
                     raise ProviderError("Page retrieval limit exceeded", "PAGE_LIMIT_EXCEEDED")
                 result.tool_calls += 1
@@ -156,24 +231,29 @@ class HarnessRuntime:
             "Return only one valid JSON object. Do not add a label, prose, or Markdown fences. "
             'Use exactly this schema: {"needs_external_information": false, "information_needed": [], '
             '"planned_tools": [], "answer_strategy": "concise public strategy"}. '
+            f"planned_tools may contain only these exact names: {task.get('allowed_tools', [])}. "
+            "The task's requested answer format applies later, not to this planning response. "
             "Do not include private reasoning.\nTASK: " + task["prompt"]
         )
         plan_message = await self._call(result, provider, scheduler, provider_id, model_id, [{"role": "user", "content": plan_prompt}], limits, temperature, seed, event)
+        parse_warnings: list[str] = []
         try:
             plan = plan_message.operational_plan or parse_structured_response(plan_message.final_answer or "")
-        except json.JSONDecodeError as exc:
-            raise ProviderError("Invalid operational plan JSON", "INVALID_STRUCTURED_OUTPUT") from exc
-        if isinstance(plan, dict) and isinstance(plan.get("OPERATIONAL_PLAN_JSON"), dict):
-            plan = plan["OPERATIONAL_PLAN_JSON"]
-        elif isinstance(plan, dict) and isinstance(plan.get("operational_plan"), dict):
-            plan = plan["operational_plan"]
-        if not isinstance(plan, dict):
-            raise ProviderError("Operational plan must be a JSON object", "INVALID_STRUCTURED_OUTPUT")
-        required = {"needs_external_information", "information_needed", "planned_tools", "answer_strategy"}
-        if not required.issubset(plan):
-            raise ProviderError("Operational plan is missing required fields", "INVALID_STRUCTURED_OUTPUT")
+        except json.JSONDecodeError:
+            plan = {}
+            parse_warnings.append("replaced_invalid_json_with_safe_plan")
+        plan, normalization_warnings = normalize_operational_plan(plan, task.get("allowed_tools", []))
+        normalization_warnings = [*parse_warnings, *normalization_warnings]
+        if normalization_warnings:
+            await event("plan_normalized", "PLANNING", {"warnings": normalization_warnings})
         result.operational_plan = plan
-        initial = [{"role": "user", "content": f"Execute this recorded operational plan with bounded read-only tools, then answer.\nPLAN: {json.dumps(plan)}\nTASK: {task['prompt']}"}]
+        await event("plan_result", None, {"plan": plan, "normalized": bool(normalization_warnings)})
+        allowed = task.get("allowed_tools", [])
+        tool_instruction = (
+            f"You may call only these exact tool names: {', '.join(allowed)}. Do not invent aliases."
+            if allowed else "No tools are available or allowed; do not call a tool."
+        )
+        initial = [{"role": "user", "content": f"Execute this recorded operational plan, then answer. {tool_instruction}\nPLAN: {json.dumps(plan)}\nTASK: {task['prompt']}"}]
         return await self._tool_loop(provider, scheduler, provider_id, model_id, task, limits, temperature, seed + 1, event, tool_evidence, initial, result)
 
     async def _h3(self, provider: ProviderAdapter, scheduler: ProviderScheduler, provider_id: str, model_id: str, task: dict[str, Any], limits: HarnessLimits, temperature: float, seed: int, event: EventCallback, tool_evidence: ToolEvidenceCallback) -> RuntimeResult:
@@ -201,6 +281,7 @@ class HarnessRuntime:
         if not {"valid", "issues", "needs_correction"}.issubset(verification):
             raise ProviderError("Verification is missing required fields", "INVALID_STRUCTURED_OUTPUT")
         result.verification = verification
+        await event("verification_result", None, {"verification": verification})
         if verification["needs_correction"]:
             correction_prompt = f"Revise the draft once using the recorded verification. Return only the final answer.\nTASK: {task['prompt']}\nDRAFT: {result.draft}\nVERIFICATION: {json.dumps(verification)}"
             corrected = await self._call(result, provider, scheduler, provider_id, model_id, [{"role": "user", "content": correction_prompt}], limits, temperature, seed + 1001, event, self.tools.schemas(task.get("allowed_tools", [])))

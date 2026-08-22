@@ -97,6 +97,30 @@ class ExperimentEngine:
             return
         started = time.perf_counter()
         actual_cost = 0.0
+        execution_started: float | None = None
+        observed_responses: list[dict[str, Any]] = []
+        observed_tool_failures = 0
+        observed_control: dict[str, Any] = {"operational_plan": None, "verification": None}
+
+        def partial_evidence() -> tuple[float, dict[str, Any]]:
+            usage = {
+                key: sum(int(item.get("usage", {}).get(key, 0)) for item in observed_responses)
+                for key in ("input_tokens", "output_tokens", "total_tokens")
+            }
+            cost = self._actual_cost(run["model_id"], usage, manifest)
+            execution_ms = (time.perf_counter() - execution_started) * 1000 if execution_started is not None else 0
+            return cost, {
+                "raw_response_json": {"messages": observed_responses},
+                "operational_plan_json": observed_control["operational_plan"],
+                "verification_json": observed_control["verification"],
+                "provider_metadata_json": [item.get("provider_metadata", {}) for item in observed_responses],
+                "input_tokens": usage["input_tokens"], "output_tokens": usage["output_tokens"],
+                "total_tokens": usage["total_tokens"],
+                "tool_calls": sum(len(item.get("tool_calls", [])) for item in observed_responses),
+                "tool_failures": observed_tool_failures, "cost_usd": cost,
+                "execution_latency_ms": execution_ms,
+                "total_wall_time_ms": (time.perf_counter() - started) * 1000,
+            }
         try:
             task_row = self.db.fetch_one("SELECT * FROM tasks WHERE task_id=?", (run["task_id"],))
             task = task_from_row(task_row)  # type: ignore[arg-type]
@@ -111,11 +135,19 @@ class ExperimentEngine:
             )
 
             async def event(kind: str, status: str | None, metadata: dict[str, Any]) -> None:
+                if kind == "model_response":
+                    observed_responses.append(metadata)
+                elif kind == "plan_result":
+                    observed_control["operational_plan"] = metadata.get("plan")
+                elif kind == "verification_result":
+                    observed_control["verification"] = metadata.get("verification")
                 self.db.add_event(experiment_id, run_id, kind, status, metadata, status)
                 if status in {item.value for item in RunStatus} and status not in {RunStatus.RETRY_WAIT, RunStatus.WAITING_FOR_CAPACITY}:
                     self.db.update_run(run_id, status)
 
             def evidence(tool_id: str, arguments: dict[str, Any], output: dict[str, Any] | None, error: dict[str, Any] | None, latency: float) -> None:
+                nonlocal observed_tool_failures
+                observed_tool_failures += int(error is not None)
                 self.db.add_tool_observation(experiment_id, run_id, tool_id, arguments, output, error, latency)
 
             execution_started = time.perf_counter()
@@ -134,7 +166,7 @@ class ExperimentEngine:
             actual_cost = self._actual_cost(run["model_id"], result.usage, manifest)
             total_ms = (time.perf_counter() - started) * 1000
             self.db.update_run(
-                run_id, RunStatus.COMPLETED, raw_response_json={"messages": result.provider_metadata},
+                run_id, RunStatus.COMPLETED, raw_response_json={"messages": observed_responses},
                 operational_plan_json=result.operational_plan, draft=result.draft, verification_json=result.verification,
                 final_answer=result.final_answer, grader_input_json=grader_input, grader_output_json=grader_output,
                 provider_metadata_json=result.provider_metadata, input_tokens=result.usage["input_tokens"],
@@ -147,13 +179,16 @@ class ExperimentEngine:
             self.db.add_event(experiment_id, run_id, "grader_result", RunStatus.COMPLETED, grader_output, "GRADING")
             self.db.add_event(experiment_id, run_id, "run_complete", RunStatus.COMPLETED, {"cost_usd": actual_cost, "score": grader_output["score"]})
         except TimeoutError:
-            self.db.update_run(run_id, RunStatus.TIMEOUT, failure_type=FailureType.EXPERIMENTAL, error_code="TIMEOUT", error_message="Harness timeout reached", completed_at=utcnow())
+            actual_cost, evidence_fields = partial_evidence()
+            self.db.update_run(run_id, RunStatus.TIMEOUT, failure_type=FailureType.EXPERIMENTAL, error_code="TIMEOUT", error_message="Harness timeout reached", completed_at=utcnow(), **evidence_fields)
         except ProviderError as exc:
             failure = FailureType.CONFIGURATION if exc.permanent else FailureType.INFRASTRUCTURE if exc.retryable else FailureType.EXPERIMENTAL
             status = RunStatus.MODEL_UNAVAILABLE if exc.code in {"HTTP_404", "MODEL_UNAVAILABLE"} else RunStatus.FAILED
-            self.db.update_run(run_id, status, failure_type=failure, error_code=exc.code, error_message=exc.message, completed_at=utcnow())
+            actual_cost, evidence_fields = partial_evidence()
+            self.db.update_run(run_id, status, failure_type=failure, error_code=exc.code, error_message=exc.message, completed_at=utcnow(), **evidence_fields)
         except Exception as exc:  # preserve unexpected failures as inspectable infrastructure observations
-            self.db.update_run(run_id, RunStatus.FAILED, failure_type=FailureType.INFRASTRUCTURE, error_code="ENGINE_ERROR", error_message=str(exc), completed_at=utcnow())
+            actual_cost, evidence_fields = partial_evidence()
+            self.db.update_run(run_id, RunStatus.FAILED, failure_type=FailureType.INFRASTRUCTURE, error_code="ENGINE_ERROR", error_message=str(exc), completed_at=utcnow(), **evidence_fields)
         finally:
             self.db.settle_budget(experiment_id, run_id, estimate, actual_cost)
             semaphore.release()

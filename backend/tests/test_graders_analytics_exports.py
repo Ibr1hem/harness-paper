@@ -26,6 +26,17 @@ def test_empty_analytics_are_truthful(db, tmp_path):
     assert analysis.overview("missing")["message"] == "No experimental data yet."
 
 
+def test_control_recovery_events_remain_visible_in_quality_control(db, manifest):
+    experiment = db.create_experiment({**manifest, "selected_harnesses": ["H2"]})
+    db.lock_experiment(experiment["experiment_id"], {"pricing_snapshot": {}})
+    run = db.list_runs(experiment["experiment_id"])[0]
+    db.add_event(experiment["experiment_id"], run["run_id"], "plan_normalized", "PLANNING", {"warnings": ["safe fallback"]})
+    db.add_event(experiment["experiment_id"], run["run_id"], "tool_call_rejected", "TOOL_EXECUTION", {"tool_id": "evaluate"})
+
+    warnings = AnalysisEngine(db).overview(experiment["experiment_id"])["qc"]
+    assert {item["code"] for item in warnings} == {"PLAN_NORMALIZED", "DISALLOWED_TOOL_ATTEMPT"}
+
+
 def test_export_formats_and_package(db, manifest, tmp_path):
     experiment = db.create_experiment({**manifest, "selected_harnesses": ["H0"]})
     db.lock_experiment(experiment["experiment_id"], {"pricing_snapshot": {}})
@@ -38,4 +49,3 @@ def test_export_formats_and_package(db, manifest, tmp_path):
         names = set(archive.namelist())
         assert {"manifest.json", "runs.csv", "runs.jsonl", "raw/events.jsonl", "metrics/overview.json", "README.md"}.issubset(names)
         assert "api_key" not in archive.read("manifest.json").decode().lower()
-

@@ -57,13 +57,14 @@ class AnalysisEngine:
     def overview(self, experiment_id: str) -> dict[str, Any]:
         runs = self.db.list_runs(experiment_id)
         completed = [run for run in runs if run["status"] == "COMPLETED"]
+        qc = [*self.quality_control(runs), *self.control_event_warnings(experiment_id)]
         counts: dict[str, int] = defaultdict(int)
         for run in runs:
             counts[run["status"]] += 1
         if not completed:
             return {
                 "empty": True, "message": "No experimental data yet.", "run_counts": dict(counts),
-                "matrix": [], "rankings": {}, "stability": [], "reversals": [], "qc": self.quality_control(runs),
+                "matrix": [], "rankings": {}, "stability": [], "reversals": [], "qc": qc,
                 "analysis_version": self.VERSION,
             }
         groups: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
@@ -88,7 +89,7 @@ class AnalysisEngine:
                     reversals.append({"left_harness": left, "right_harness": right, "model_a": model_a, "model_b": model_b})
         return {
             "empty": False, "run_counts": dict(counts), "matrix": matrix, "rankings": rankings,
-            "stability": stability, "reversals": reversals, "qc": self.quality_control(runs),
+            "stability": stability, "reversals": reversals, "qc": qc,
             "totals": {"cost_usd": sum(run["cost_usd"] for run in completed), "tokens": sum(run["total_tokens"] for run in completed), "tool_calls": sum(run["tool_calls"] for run in completed)},
             "analysis_version": self.VERSION,
         }
@@ -109,3 +110,22 @@ class AnalysisEngine:
                 warnings.append({"run_id": run["run_id"], "code": "INSTRUMENTATION_FAILURE", "severity": "high"})
         return warnings
 
+    def control_event_warnings(self, experiment_id: str) -> list[dict[str, Any]]:
+        warning_types = {
+            "plan_normalized": ("PLAN_NORMALIZED", "medium"),
+            "tool_call_rejected": ("DISALLOWED_TOOL_ATTEMPT", "medium"),
+        }
+        warnings, seen = [], set()
+        for event in self.db.events(experiment_id):
+            if event["event_type"] not in warning_types or not event.get("run_id"):
+                continue
+            code, severity = warning_types[event["event_type"]]
+            key = (event["run_id"], code)
+            if key in seen:
+                continue
+            seen.add(key)
+            warnings.append({
+                "run_id": event["run_id"], "code": code, "severity": severity,
+                "detail": event.get("metadata", {}),
+            })
+        return warnings

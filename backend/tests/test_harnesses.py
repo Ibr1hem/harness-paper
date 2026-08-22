@@ -81,17 +81,26 @@ class WrongStructuredShapeProvider(MockProvider):
 
 
 @pytest.mark.parametrize("encoded_value", ["42", "[]", "null", '"not an object"'])
-@pytest.mark.parametrize([
-    "harness", "marker", "expected_message",
-], [
-    (HarnessId.H2, "needs_external_information", "Operational plan must be a JSON object"),
-    (HarnessId.H3, '"needs_correction"', "Verification must be a JSON object"),
-])
-async def test_wrong_structured_json_shape_is_normalized(harness, marker, expected_message, encoded_value):
+async def test_wrong_verification_shape_remains_inspectable_failure(encoded_value):
     with pytest.raises(ProviderError) as captured:
-        await _run(harness, WrongStructuredShapeProvider(marker, encoded_value))
+        await _run(HarnessId.H3, WrongStructuredShapeProvider('"needs_correction"', encoded_value))
     assert captured.value.code == "INVALID_STRUCTURED_OUTPUT"
-    assert captured.value.message == expected_message
+    assert captured.value.message == "Verification must be a JSON object"
+
+
+@pytest.mark.parametrize("encoded_value", ["42", "[]", "null", '"not an object"', "not JSON at all"])
+async def test_wrong_plan_shape_is_safely_normalized(encoded_value):
+    result, events, _ = await _run(
+        HarnessId.H2, WrongStructuredShapeProvider("needs_external_information", encoded_value),
+    )
+    assert result.final_answer
+    assert result.operational_plan == {
+        "needs_external_information": False,
+        "information_needed": [],
+        "planned_tools": [],
+        "answer_strategy": "Answer the task directly and obey its requested output format.",
+    }
+    assert any(kind == "plan_normalized" for kind, _, _ in events)
 
 
 class DecoratedStructuredProvider(MockProvider):
@@ -130,6 +139,26 @@ class ToolLoopProvider(MockProvider):
 async def test_tool_limit_is_an_observation_not_an_infinite_loop():
     with pytest.raises(Exception, match="Tool call limit exceeded"):
         await _run(HarnessId.H1, ToolLoopProvider("openai"))
+
+
+class InventedToolThenAnswerProvider(MockProvider):
+    async def generate(self, **kwargs):
+        if any(message.get("type") == "function_call_output" for message in kwargs["messages"]):
+            return ProviderMessage(final_answer="391", usage={})
+        prompt = str(kwargs["messages"][-1].get("content", ""))
+        if prompt.startswith("Return only one valid JSON object"):
+            return await super().generate(**kwargs)
+        return ProviderMessage(tool_calls=[ToolCall(id="evaluate", arguments={"expression": "17*23"})], usage={})
+
+
+async def test_disallowed_tool_is_rejected_then_model_gets_bounded_correction():
+    result, events, evidence = await _run(HarnessId.H2, InventedToolThenAnswerProvider("openai"))
+    assert result.final_answer == "391"
+    assert result.tool_calls == 1
+    assert result.tool_failures == 1
+    assert evidence[0][0] == "evaluate"
+    assert evidence[0][3]["code"] == "DISALLOWED_TOOL"
+    assert any(kind == "tool_call_rejected" for kind, _, _ in events)
 
 
 class SlowProvider(MockProvider):

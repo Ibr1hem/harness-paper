@@ -5,6 +5,11 @@ import sqlite3
 
 import pytest
 
+from backend.engine import ExperimentEngine
+from backend.providers import MockProvider
+from backend.schemas import ProviderMessage
+from backend.tools import ToolRegistry
+
 
 def test_matrix_lock_is_seeded_and_manifest_is_immutable(db, manifest):
     experiment = db.create_experiment(manifest)
@@ -64,3 +69,35 @@ def test_budget_reservation_prevents_overspend(db, manifest):
     assert not db.reserve_budget(experiment["experiment_id"], first["run_id"], "openai", 0.3, 1, 1)
     db.settle_budget(experiment["experiment_id"], first["run_id"], 0.8, 0.6)
     assert db.reserve_budget(experiment["experiment_id"], first["run_id"], "openai", 0.3, 1, 1)
+
+
+class InvalidVerificationProvider(MockProvider):
+    async def generate(self, **kwargs):
+        prompt = str(kwargs["messages"][-1].get("content", ""))
+        if '"needs_correction"' in prompt:
+            return ProviderMessage(
+                final_answer="42", usage={"input_tokens": 3, "output_tokens": 1, "total_tokens": 4},
+                provider_metadata={"stage": "verification"},
+            )
+        return await super().generate(**kwargs)
+
+
+async def test_failed_run_preserves_provider_responses_usage_and_cost(db, manifest):
+    configured = {**manifest, "selected_harnesses": ["H3"]}
+    experiment = db.create_experiment(configured)
+    db.lock_experiment(experiment["experiment_id"], {
+        "pricing_snapshot": {
+            "gpt-5.6-luna": {"input_price_per_1m": 0.20, "output_price_per_1m": 1.20},
+        },
+    })
+    engine = ExperimentEngine(db, {"openai": InvalidVerificationProvider("openai")}, ToolRegistry())
+    engine.start(experiment["experiment_id"])
+    await engine.tasks[experiment["experiment_id"]]
+
+    run = db.list_runs(experiment["experiment_id"])[0]
+    assert run["status"] == "FAILED"
+    assert run["error_code"] == "INVALID_STRUCTURED_OUTPUT"
+    assert len(run["raw_response"]["messages"]) == 2
+    assert run["provider_metadata"][1]["stage"] == "verification"
+    assert run["total_tokens"] == 20
+    assert run["cost_usd"] > 0
