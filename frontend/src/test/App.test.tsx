@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import App, { parseUsdPerMillion } from "../App";
+import App, { Heatmap, parseUsdPerMillion } from "../App";
 
 const eventSources: MockEventSource[] = [];
 
@@ -84,4 +84,16 @@ test.each([
 
 test.each(["", "$", "two", "2 USD", "-1", "1,000"])("rejects ambiguous price format %s", value => {
   expect(parseUsdPerMillion(value)).toBeNull();
+});
+
+test("explains heatmap scores, colors, harnesses, and sample counts", () => {
+  render(<Heatmap data={[{ model_id: "sample/model", harness_id: "H2", score: 0.6, n: 5 }]} />);
+  expect(screen.getByText("How to read this map")).toBeInTheDocument();
+  expect(screen.getAllByText("0.600")).toHaveLength(2);
+  expect(screen.getByText((_, element) => element?.tagName === "P" && element.textContent?.includes("means 60% passed") === true)).toBeInTheDocument();
+  expect(screen.getByText("0.500–0.749")).toBeInTheDocument();
+  expect(screen.getByText("Mixed", { selector: ".legend-item small" })).toBeInTheDocument();
+  expect(screen.getByLabelText("sample/model, H2 Plan + Tools: 60.0% passed across 5 completed observations")).toBeInTheDocument();
+  expect(screen.getByText("60.0% · n=5")).toBeInTheDocument();
+  expect(screen.getAllByText("No data")).toHaveLength(3);
 });

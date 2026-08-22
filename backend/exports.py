@@ -100,14 +100,29 @@ class ExportService:
             raise RuntimeError("Install the 'figures' dependency to export figures") from exc
         models = sorted({row["model_id"] for row in data["matrix"]})
         harnesses = [item for item in ("H0", "H1", "H2", "H3") if any(row["harness_id"] == item for row in data["matrix"])]
-        lookup = {(row["model_id"], row["harness_id"]): row["score"] for row in data["matrix"]}
-        values = [[lookup.get((model, harness), float("nan")) for harness in harnesses] for model in models]
-        figure, axis = plt.subplots(figsize=(8, max(3, len(models) * 0.45)), constrained_layout=True)
-        image = axis.imshow(values, vmin=0, vmax=1, cmap="viridis", aspect="auto")
-        axis.set_xticks(range(len(harnesses)), harnesses)
+        lookup = {(row["model_id"], row["harness_id"]): row for row in data["matrix"]}
+        values = [[lookup.get((model, harness), {}).get("score", float("nan")) for harness in harnesses] for model in models]
+        figure, axis = plt.subplots(figsize=(9, max(3.5, len(models) * 0.55)), constrained_layout=True)
+        color_map = plt.get_cmap("viridis").copy()
+        color_map.set_bad(color="#293132")
+        image = axis.imshow(values, vmin=0, vmax=1, cmap=color_map, aspect="auto")
+        harness_names = {"H0": "Direct", "H1": "Tools", "H2": "Plan + Tools", "H3": "Verify + Tools"}
+        axis.set_xticks(range(len(harnesses)), [f"{item}\n{harness_names[item]}" for item in harnesses])
         axis.set_yticks(range(len(models)), models)
-        axis.set_title("Model × Harness Performance")
-        figure.colorbar(image, ax=axis, label="Score")
+        axis.set_title("Model × Harness Performance\nMean deterministic grader score; higher is better", pad=12)
+        axis.set_xlabel("Cell label: mean score (n = completed observations)")
+        for model_index, model in enumerate(models):
+            for harness_index, harness in enumerate(harnesses):
+                row = lookup.get((model, harness))
+                if row is None:
+                    axis.text(harness_index, model_index, "—\nNo data", ha="center", va="center", color="white", fontsize=7)
+                    continue
+                score = row["score"]
+                text_color = "#111111" if score >= 0.68 else "white"
+                axis.text(harness_index, model_index, f"{score:.3f}\n(n={row['n']})", ha="center", va="center", color=text_color, fontsize=7, fontweight="bold")
+        colorbar = figure.colorbar(image, ax=axis, label="Mean score")
+        colorbar.set_ticks([0, .25, .5, .75, 1])
+        colorbar.set_ticklabels(["0.00 none passed", "0.25 low", "0.50 mixed", "0.75 strong", "1.00 all passed"])
         buffer = io.BytesIO()
         figure.savefig(buffer, format=format_name, dpi=dpi, metadata={"Title": f"{experiment_id} Model x Harness", "Subject": f"manifest={self.db.get_experiment(experiment_id)['manifest_hash']}"})  # type: ignore[index]
         plt.close(figure)
