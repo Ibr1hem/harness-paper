@@ -58,6 +58,32 @@ class ExportService:
     def paper_tables(self, experiment_id: str) -> dict[str, list[dict[str, Any]]]:
         report = self.paper.report(experiment_id)
         accounting = report["accounting"]
+        omnibus = report.get("primary_interaction_test")
+        inferential_rows = []
+        if omnibus:
+            inferential_rows.append({
+                "record_type": "omnibus",
+                "term": "Model × Harness interaction — omnibus",
+                "test": omnibus["test"], "method": omnibus["method"],
+                "chi_square": omnibus["chi_square"], "df": omnibus["df"],
+                "estimate_log_odds": None, "standard_error": None, "odds_ratio": None,
+                "confidence_interval_95": None, "test_statistic": omnibus["chi_square"],
+                "p_value": omnibus["p_value"], "p_value_holm": None,
+                "n": omnibus["n"], "clusters": omnibus["clusters"],
+                "multiplicity": omnibus["multiplicity"],
+            })
+        inferential_rows.extend({
+            "record_type": "coefficient", "term": row["term"], "test": None,
+            "method": "GEE coefficient Wald test", "chi_square": None, "df": None,
+            "estimate_log_odds": row["estimate_log_odds"],
+            "standard_error": row["standard_error"], "odds_ratio": row["odds_ratio"],
+            "confidence_interval_95": row["confidence_interval_95"],
+            "test_statistic": row["test_statistic"], "p_value": row["p_value"],
+            "p_value_holm": row["p_value_holm"],
+            "n": report["inferential_model"].get("n"),
+            "clusters": report["inferential_model"].get("clusters"),
+            "multiplicity": "coefficient table; Holm values retained",
+        } for row in report["inferential_model"].get("rows", []))
         ranking_rows = [
             {"harness_id": harness, "rank": rank, "model_id": model,
              **next(row for row in report["matrix"] if row["model_id"] == model and row["harness_id"] == harness)}
@@ -83,11 +109,49 @@ class ExportService:
             "model-ranking": ranking_rows,
             "cost-efficiency": report["matrix"],
             "tool-failure-behavior": [{"category": key, "count": value} for key, value in report["qc"]["counts"].items()],
-            "inferential-model": report["inferential_model"]["rows"],
+            "inferential-model": inferential_rows,
             "pairwise-comparisons": report["pairwise_comparisons"],
             "missingness-sensitivity": sensitivity_rows,
             "repetition-stability": repetition_rows,
+            "task-type-analysis": report["subgroup_tables"]["task_type"],
+            "difficulty-analysis": report["subgroup_tables"]["difficulty"],
+            "tool-requirement-analysis": report["subgroup_tables"]["tool_requirement"],
         }
+
+    @staticmethod
+    def paper_summary_markdown(report: dict[str, Any]) -> str:
+        test = report.get("primary_interaction_test")
+        if not test:
+            interaction = "Primary interaction test was unavailable."
+        else:
+            interaction = f"""## Primary interaction test
+
+- Test: {test['test']}
+- χ²({test['df']}): {test['chi_square']:.6g}
+- p-value: {test['p_value']:.6g}
+- N: {test['n']:,}
+- Task clusters: {test['clusters']}
+- Interpretation: {test['interpretation']}
+"""
+        reconciliation = report["subgroup_reconciliation"]
+        return f"""# HarnessShift Paper Analysis Summary
+
+Analysis revision: {report['analysis_version']}
+
+Primary analyzed N: {report['accounting']['analyzed_conditions']:,}
+
+{interaction}
+## Multiple comparisons
+
+- Omnibus interaction test: unadjusted primary hypothesis test
+- Pairwise comparisons: Holm-adjusted
+
+## Exploratory subgroup reconciliation
+
+- Task type: {reconciliation['task_type']:,}
+- Difficulty: {reconciliation['difficulty']:,}
+- Tool requirement: {reconciliation['tool_requirement']:,}
+"""
 
     def table(
         self, experiment_id: str, format_name: str, table_name: str = "model-harness-performance",
@@ -188,6 +252,19 @@ class ExportService:
             archive.writestr("paper/qc_classification.json", json.dumps(paper["qc"], indent=2))
             archive.writestr("paper/sensitivity.json", json.dumps(paper["sensitivity"], indent=2))
             archive.writestr("paper/inferential_model.json", json.dumps(paper["inferential_model"], indent=2))
+            archive.writestr("paper/omnibus_interaction.json", json.dumps(paper["primary_interaction_test"], indent=2))
+            archive.writestr("paper/task_metadata_integrity.json", json.dumps(paper["metadata_integrity"], indent=2))
+            archive.writestr("paper/analysis_summary.json", json.dumps(paper["paper_summary"], indent=2))
+            archive.writestr("paper/analysis_summary.md", self.paper_summary_markdown(paper))
+            archive.writestr("paper/analysis_revision.json", json.dumps({
+                "analysis_version": paper["analysis_version"],
+                "parent_analysis_version": paper["parent_analysis_version"],
+                "source_experiment_id": paper["source_experiment_id"],
+                "source_manifest_hash": paper["source_manifest_hash"],
+                "git_commit": paper["git_commit"],
+                "reason": "task metadata join repair + formal omnibus interaction test",
+                "experimental_data_changed": False,
+            }, indent=2))
             for table_name in self.paper_tables(experiment_id):
                 for format_name, extension in (("csv", "csv"), ("json", "json"), ("markdown", "md"), ("latex", "tex")):
                     archive.writestr(

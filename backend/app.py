@@ -200,7 +200,7 @@ def _snapshot(db: Database, manifest: dict[str, Any], search_metadata: dict[str,
         tuple(manifest["selected_task_ids"]),
     )
     return {
-        "captured_at": utcnow(), "git_commit_hash": commit, "code_version": "3.2.2",
+        "captured_at": utcnow(), "git_commit_hash": commit, "code_version": "3.2.3",
         "benchmark_name": "HarnessShift Benchmark", "benchmark_version": manifest["benchmark_version"],
         "benchmark_manifest_hash": sha256_json(tasks), "selected_task_ids": manifest["selected_task_ids"],
         "task_versions": {task["task_id"]: task["task_version"] for task in tasks},
@@ -331,7 +331,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if not task.done():
                 task.cancel()
 
-    app = FastAPI(title="HarnessShift v3", version="3.2.2", lifespan=lifespan)
+    app = FastAPI(title="HarnessShift v3", version="3.2.3", lifespan=lifespan)
     app.state.db, app.state.engine, app.state.settings, app.state.tools = db, engine, settings, tools
     app.add_middleware(
         CORSMiddleware, allow_origins=list(settings.cors_origins), allow_credentials=True,
@@ -341,7 +341,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/health")
     def health() -> dict[str, Any]:
         return {
-            "ok": True, "version": "3.2.2", "database": db.path.exists(),
+            "ok": True, "version": "3.2.3", "database": db.path.exists(),
             "provider_mode": settings.provider_mode, "live_dispatch_enabled": settings.provider_mode == "live",
             "warning": "Mock provider outputs are test-only." if settings.provider_mode == "mock" else None,
         }

@@ -11,10 +11,16 @@ from itertools import combinations
 from typing import Any
 
 from .analytics import _ranks, kendall, spearman
-from .db import Database, canonical_json
+from .db import Database, canonical_json, sha256_json
 
-ANALYSIS_VERSION = "paper-analysis-v3.2.2"
+ANALYSIS_VERSION = "paper-analysis-v3.2.3"
+PARENT_ANALYSIS_VERSION = "paper-analysis-v3.2.2"
 SELECTION_RULE_VERSION = "final-outcome-v1"
+PRIMARY_MODEL_FORMULA = "success ~ model * harness + repetition"
+
+
+class AnalysisIntegrityError(RuntimeError):
+    """The paper analysis cannot be tied unambiguously to its frozen inputs."""
 
 
 def _now() -> str:
@@ -66,7 +72,148 @@ class PaperAnalysis:
         self.db = db
         self._cache: dict[str, dict[str, Any]] = {}
 
-    def final_outcomes(self, experiment_id: str) -> list[dict[str, Any]]:
+    @staticmethod
+    def _enrich_task_metadata(
+        outcomes: list[dict[str, Any]],
+        task_rows: list[dict[str, Any]],
+        expected_versions: dict[str, str] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Join authoritative task metadata without mutating selected outcomes or raw runs."""
+        expected_versions = expected_versions or {}
+        by_id: dict[str, dict[str, Any]] = {}
+        duplicates: set[str] = set()
+        for task in task_rows:
+            task_id = task.get("task_id")
+            if not task_id:
+                raise AnalysisIntegrityError("Frozen benchmark task is missing task_id")
+            if task_id in by_id:
+                duplicates.add(task_id)
+            by_id[task_id] = task
+        if duplicates:
+            raise AnalysisIntegrityError(
+                "Ambiguous frozen benchmark task mapping for: " + ", ".join(sorted(duplicates))
+            )
+
+        unresolved = sorted({row["task_id"] for row in outcomes if row["task_id"] not in by_id})
+        if unresolved:
+            raise AnalysisIntegrityError(
+                "Final outcomes do not resolve to the frozen benchmark: " + ", ".join(unresolved)
+            )
+
+        fields = ("task_type", "difficulty", "tool_requirement")
+        warnings = []
+        enriched = []
+        for outcome in outcomes:
+            task = by_id[outcome["task_id"]]
+            missing = [field for field in fields if not task.get(field)]
+            if missing:
+                raise AnalysisIntegrityError(
+                    f"Frozen task {outcome['task_id']} lacks required metadata: {', '.join(missing)}"
+                )
+            expected_version = expected_versions.get(outcome["task_id"])
+            actual_version = str(task.get("task_version") or "")
+            if expected_version and actual_version != expected_version:
+                raise AnalysisIntegrityError(
+                    f"Frozen task version mismatch for {outcome['task_id']}: "
+                    f"manifest={expected_version}, benchmark={actual_version or 'missing'}"
+                )
+            disagreements = {
+                field: {"derived": outcome.get(field), "frozen_benchmark": task[field]}
+                for field in fields
+                if outcome.get(field) is not None and outcome.get(field) != task[field]
+            }
+            if disagreements:
+                warnings.append({
+                    "condition_id": outcome["condition_id"], "task_id": outcome["task_id"],
+                    "warning": "derived_metadata_disagrees_with_frozen_benchmark",
+                    "fields": disagreements,
+                })
+            enriched.append({
+                **outcome,
+                "task_version": actual_version,
+                **{field: task[field] for field in fields},
+                "task_metadata_source": "frozen_benchmark",
+            })
+        return enriched, warnings
+
+    def _frozen_task_metadata(
+        self, experiment: dict[str, Any], outcomes: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        manifest = experiment["manifest"]
+        benchmark_version = manifest["benchmark_version"]
+        reproducibility = manifest.get("reproducibility", {})
+        recorded_version = reproducibility.get("benchmark_version")
+        if recorded_version and recorded_version != benchmark_version:
+            raise AnalysisIntegrityError(
+                f"Locked manifest benchmark version conflict: {benchmark_version} vs {recorded_version}"
+            )
+        version = self.db.fetch_one(
+            "SELECT * FROM benchmark_versions WHERE benchmark_version=?", (benchmark_version,),
+        )
+        strict_frozen = manifest.get("stage") == "FULL_EXPERIMENT" or manifest.get("mode") == "full_experiment"
+        if not version:
+            raise AnalysisIntegrityError(f"Benchmark version {benchmark_version} is not installed")
+        if strict_frozen and version.get("status") != "FROZEN":
+            raise AnalysisIntegrityError(
+                f"Full Experiment benchmark {benchmark_version} is not frozen"
+            )
+
+        selected_ids = list(manifest.get("selected_task_ids") or [])
+        if not selected_ids:
+            raise AnalysisIntegrityError("Locked experiment manifest has no selected task IDs")
+        placeholders = ",".join("?" for _ in selected_ids)
+        rows = self.db.fetch_all(
+            f"""SELECT t.task_id,t.task_version,t.task_type,t.difficulty,t.tool_requirement
+            FROM benchmark_members bm JOIN tasks t ON t.task_id=bm.task_id
+            WHERE bm.benchmark_version=? AND bm.task_id IN ({placeholders})""",
+            (benchmark_version, *selected_ids),
+        )
+        by_id = {row["task_id"]: row for row in rows}
+        missing_members = [task_id for task_id in selected_ids if task_id not in by_id]
+        if missing_members:
+            raise AnalysisIntegrityError(
+                "Locked tasks are absent from frozen benchmark membership: "
+                + ", ".join(missing_members)
+            )
+        ordered_rows = [by_id[task_id] for task_id in selected_ids]
+        version_rows = [
+            {"task_id": row["task_id"], "task_version": row["task_version"]}
+            for row in ordered_rows
+        ]
+        computed_hash = sha256_json(version_rows)
+        recorded_hash = reproducibility.get("benchmark_manifest_hash")
+        if recorded_hash and computed_hash != recorded_hash:
+            raise AnalysisIntegrityError(
+                "Frozen benchmark task/version hash does not match the locked Full Experiment manifest"
+            )
+        enriched, warnings = self._enrich_task_metadata(
+            outcomes, ordered_rows, reproducibility.get("task_versions") or {},
+        )
+        analyzed = [row for row in enriched if row["score"] is not None]
+        coverage = {
+            field: sum(row.get(field) is not None for row in analyzed)
+            for field in ("task_type", "difficulty", "tool_requirement")
+        }
+        if any(count != len(analyzed) for count in coverage.values()):
+            raise AnalysisIntegrityError(
+                f"Frozen task metadata coverage is incomplete: {coverage}, analyzed={len(analyzed)}"
+            )
+        return enriched, {
+            "status": "complete",
+            "metadata_authority": "locked Full Experiment frozen benchmark",
+            "benchmark_version": benchmark_version,
+            "benchmark_status": version.get("status"),
+            "recorded_task_version_hash": recorded_hash,
+            "computed_task_version_hash": computed_hash,
+            "frozen_benchmark_content_hash": version.get("manifest_hash"),
+            "selected_task_count": len(selected_ids),
+            "resolved_task_count": len({row["task_id"] for row in enriched}),
+            "analyzed_outcomes": len(analyzed),
+            "coverage": coverage,
+            "warnings": warnings,
+        }
+
+    def _selected_outcomes(self, experiment_id: str) -> list[dict[str, Any]]:
         runs = self.db.list_runs(experiment_id)
         models = {row["model_id"]: row for row in self.db.fetch_all("SELECT * FROM models")}
         groups: dict[tuple[str, str, str, int], list[dict[str, Any]]] = defaultdict(list)
@@ -120,6 +267,15 @@ class PaperAnalysis:
         return sorted(outcomes, key=lambda row: (
             row["model_id"], row["harness_id"], row["task_id"], row["repetition_index"],
         ))
+
+    def final_outcomes(self, experiment_id: str) -> list[dict[str, Any]]:
+        experiment = self.db.get_experiment(experiment_id)
+        if not experiment:
+            raise KeyError(experiment_id)
+        enriched, _ = self._frozen_task_metadata(
+            experiment, self._selected_outcomes(experiment_id),
+        )
+        return enriched
 
     @staticmethod
     def _scenario_matrix(
@@ -265,8 +421,49 @@ class PaperAnalysis:
         return results
 
     @staticmethod
+    def _subgroup_summary(
+        outcomes: list[dict[str, Any]], field: str,
+    ) -> list[dict[str, Any]]:
+        analyzed = [row for row in outcomes if row["score"] is not None]
+        grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+        for row in analyzed:
+            category = row.get(field)
+            if category is None:
+                category = "null"
+            grouped[(str(category), row["harness_id"])].append(row)
+        baselines = {
+            category: statistics.fmean(bool(row["success"]) for row in values)
+            for (category, harness), values in grouped.items() if harness == "H0"
+        }
+        result = []
+        for (category, harness), values in sorted(grouped.items()):
+            success_rate = statistics.fmean(bool(row["success"]) for row in values)
+            score = statistics.fmean(float(row["score"]) for row in values)
+            baseline = baselines.get(category)
+            result.append({
+                "analysis_label": "Exploratory subgroup analysis",
+                "grouping": field, "category": category, "harness_id": harness,
+                "n": len(values), "success_count": sum(bool(row["success"]) for row in values),
+                "success_rate": success_rate, "mean_score": score,
+                "delta_success_rate_over_h0": (
+                    success_rate - baseline if baseline is not None and harness != "H0" else 0.0
+                ),
+                "mean_tool_calls": statistics.fmean(float(row["tool_calls"] or 0) for row in values),
+                "total_cost_usd": sum(float(row["cost_usd"] or 0) for row in values),
+            })
+        return result
+
+    @staticmethod
+    def _model_harness_interaction_terms(term_names: list[str]) -> list[str]:
+        return [
+            term for term in term_names
+            if ":" in term and "C(model)" in term and "C(harness)" in term
+        ]
+
+    @staticmethod
     def _gee(outcomes: list[dict[str, Any]]) -> dict[str, Any]:
         try:
+            import numpy as np
             import pandas as pd
             import statsmodels.api as sm
             import statsmodels.formula.api as smf
@@ -284,9 +481,9 @@ class PaperAnalysis:
                 "rows": [],
             }
         try:
-            formula = "success ~ C(model) * C(harness) + C(repetition)"
+            fitted_formula = "success ~ C(model) * C(harness) + C(repetition)"
             fitted = smf.gee(
-                formula,
+                fitted_formula,
                 groups="task_id", data=frame, family=sm.families.Binomial(),
                 cov_struct=sm.cov_struct.Exchangeable(),
             ).fit(maxiter=100)
@@ -308,15 +505,54 @@ class PaperAnalysis:
             adjusted = holm([row["p_value"] for row in rows])
             for row, value in zip(rows, adjusted, strict=True):
                 row["p_value_holm"] = value
+            term_names = list(fitted.params.index)
+            interaction_terms = PaperAnalysis._model_harness_interaction_terms(term_names)
+            if not interaction_terms:
+                raise ValueError("Primary GEE contains no Model × Harness interaction coefficients")
+            restriction = np.zeros((len(interaction_terms), len(term_names)))
+            for row_index, term in enumerate(interaction_terms):
+                restriction[row_index, term_names.index(term)] = 1.0
+            joint = fitted.wald_test(restriction, scalar=True)
+            chi_square = float(np.asarray(joint.statistic).squeeze())
+            p_value = float(np.asarray(joint.pvalue).squeeze())
+            degrees_freedom = int(joint.df_denom)
+            if degrees_freedom != len(interaction_terms):
+                raise ValueError(
+                    "Joint Wald degrees of freedom do not match the interaction coefficient block"
+                )
+            if not math.isfinite(chi_square) or not math.isfinite(p_value) or not 0 <= p_value <= 1:
+                raise ValueError("Joint Wald interaction test returned a non-finite result")
+            omnibus = {
+                "test": "model_harness_interaction_omnibus",
+                "method": "GEE joint Wald test",
+                "null_hypothesis": "all model × harness interaction coefficients equal zero",
+                "chi_square": chi_square, "df": degrees_freedom, "p_value": p_value,
+                "n": len(frame), "clusters": int(frame["task_id"].nunique()),
+                "model_formula": PRIMARY_MODEL_FORMULA,
+                "fitted_formula": fitted_formula,
+                "covariance": "robust", "working_correlation": "exchangeable",
+                "coefficient_terms": interaction_terms,
+                "multiplicity": "unadjusted primary hypothesis test",
+                "interpretation": (
+                    "Evidence indicates that harness effects differ across models."
+                    if p_value < 0.05 else
+                    "The omnibus test did not provide sufficient evidence that harness effects differ across models."
+                ),
+            }
             return {
                 "status": "complete", "method": "GEE logistic; task_id cluster; exchangeable working correlation; robust covariance",
-                "formula": formula,
+                "formula": PRIMARY_MODEL_FORMULA, "fitted_formula": fitted_formula,
                 "specification_note": (
                     "Task is handled as the repeated-measure cluster. Task-level covariates were not added "
                     "to the confirmatory fit because they produced separation/non-finite robust estimates; "
                     "task-family interactions remain exploratory descriptive analyses."
                 ),
                 "n": len(frame), "clusters": int(frame["task_id"].nunique()), "rows": rows,
+                "omnibus_interaction": omnibus,
+                "multiple_comparisons": {
+                    "omnibus_interaction": "unadjusted primary hypothesis test",
+                    "planned_pairwise_comparisons": "Holm-adjusted",
+                },
             }
         except Exception as exc:  # Numerical failures are reported, never hidden.
             return {"status": "failed", "error": str(exc), "rows": []}
@@ -327,7 +563,9 @@ class PaperAnalysis:
         experiment = self.db.get_experiment(experiment_id)
         if not experiment:
             raise KeyError(experiment_id)
-        outcomes = self.final_outcomes(experiment_id)
+        outcomes, metadata_integrity = self._frozen_task_metadata(
+            experiment, self._selected_outcomes(experiment_id),
+        )
         attempts = self.db.list_runs(experiment_id)
         analyzed = [row for row in outcomes if row["score"] is not None]
         missing = [row for row in outcomes if row["score"] is None]
@@ -335,6 +573,19 @@ class PaperAnalysis:
         sensitivity = self._sensitivity(outcomes)
         pairwise = self._pairwise(outcomes)
         gee = self._gee(outcomes)
+        subgroup_tables = {
+            "task_type": self._subgroup_summary(outcomes, "task_type"),
+            "difficulty": self._subgroup_summary(outcomes, "difficulty"),
+            "tool_requirement": self._subgroup_summary(outcomes, "tool_requirement"),
+        }
+        subgroup_reconciliation = {
+            field: sum(row["n"] for row in rows)
+            for field, rows in subgroup_tables.items()
+        }
+        if any(total != len(analyzed) for total in subgroup_reconciliation.values()):
+            raise AnalysisIntegrityError(
+                f"Exploratory subgroup totals do not reconcile: {subgroup_reconciliation}"
+            )
         qc = self._qc(experiment_id, outcomes)
         completion = self.db.fetch_one(
             "SELECT * FROM experiment_completion_metadata WHERE experiment_id=?", (experiment_id,),
@@ -365,8 +616,22 @@ class PaperAnalysis:
                 "delta_tool_calls": numeric_delta("mean_tool_calls"),
                 "delta_tokens": numeric_delta("mean_tokens"),
             })
+        primary_interaction = gee.get("omnibus_interaction")
+        paper_summary = {
+            "analysis_version": ANALYSIS_VERSION,
+            "title": "HarnessShift computed Paper Analysis Summary",
+            "paper_readiness": status,
+            "primary_interaction_test": primary_interaction,
+            "subgroup_reconciliation": subgroup_reconciliation,
+            "metadata_coverage": metadata_integrity["coverage"],
+            "multiple_comparisons": {
+                "omnibus_interaction_test": "unadjusted primary hypothesis test",
+                "pairwise_comparisons": "Holm-adjusted",
+            },
+        }
         report = {
             "analysis_version": ANALYSIS_VERSION, "selection_rule_version": SELECTION_RULE_VERSION,
+            "parent_analysis_version": PARENT_ANALYSIS_VERSION,
             "source_experiment_id": experiment_id, "source_manifest_hash": experiment.get("manifest_hash"),
             "experiment_runtime_version": experiment["manifest"].get("reproducibility", {}).get("code_version") or "unrecorded",
             "git_commit": _git_commit(),
@@ -383,6 +648,11 @@ class PaperAnalysis:
             "delta_over_h0": delta_over_h0,
             "rank_stability": [{"left": a, "right": b, "kendall_tau": kendall(rankings[a], rankings[b]), "spearman_rho": spearman(rankings[a], rankings[b])} for a, b in combinations(sorted(rankings), 2)],
             "sensitivity": sensitivity, "pairwise_comparisons": pairwise, "inferential_model": gee,
+            "primary_interaction_test": primary_interaction,
+            "subgroup_tables": subgroup_tables,
+            "subgroup_reconciliation": subgroup_reconciliation,
+            "metadata_integrity": metadata_integrity,
+            "paper_summary": paper_summary,
             "qc": qc, "completion_metadata": completion, "paper_readiness": status,
             "primary_endpoint": "binary task success", "final_outcomes": outcomes,
         }
@@ -396,10 +666,18 @@ class PaperAnalysis:
             "original_manifest_hash": report["source_manifest_hash"],
             "original_runtime_version": report["experiment_runtime_version"],
             "analysis_version": ANALYSIS_VERSION, "selection_rule_version": SELECTION_RULE_VERSION,
+            "parent_analysis_version": PARENT_ANALYSIS_VERSION,
             **report["accounting"],
             "missing_condition_ids": [row["condition_id"] for row in report["missing_conditions"]],
             "analysis_timestamp": _now(), "git_commit": report["git_commit"],
-            "reason": "Post-run paper analysis separates execution attempts from experimental conditions and declares infrastructure missingness without altering raw evidence.",
+            "experimental_data_changed": False,
+            "reason": "task metadata join repair + formal omnibus interaction test",
+            "change_log": [
+                "Repaired deterministic benchmark metadata enrichment for nine analyzed outcomes.",
+                "No experimental observations, scores, attempts, or missingness classifications changed.",
+                "Added the predefined joint Wald test for the Model × Harness interaction to the primary GEE reporting layer.",
+                "Regenerated subgroup summaries using complete frozen task metadata.",
+            ],
         }
         return amendment
 
