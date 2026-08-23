@@ -153,6 +153,9 @@ class ExportService:
         analysis = self.analysis.overview(experiment_id)
         paper = self.paper.report(experiment_id)
         amendment = self.paper.freeze_amendment(experiment_id)
+        amendment_rows = self.db.fetch_all(
+            "SELECT * FROM analysis_amendments WHERE experiment_id=? ORDER BY created_at", (experiment_id,),
+        )
         source_metadata = self.source_metadata(experiment)
         runs_csv, _ = self.runs(experiment_id, "csv")
         runs_jsonl, _ = self.runs(experiment_id, "jsonl")
@@ -168,6 +171,11 @@ class ExportService:
             archive.writestr("raw/events.jsonl", "\n".join(canonical_json(event) for event in events))
             archive.writestr("metrics/overview.json", json.dumps(analysis, indent=2))
             archive.writestr("paper/analysis_amendment.json", json.dumps(amendment, indent=2))
+            archive.writestr("paper/analysis_amendments.json", json.dumps([
+                {**{key: value for key, value in row.items() if key != "amendment_json"},
+                 "amendment": json.loads(row["amendment_json"])}
+                for row in amendment_rows
+            ], indent=2))
             archive.writestr("paper/final_outcomes.jsonl", "\n".join(canonical_json(row) for row in paper["final_outcomes"]))
             archive.writestr("paper/analyzed_outcomes.jsonl", "\n".join(
                 canonical_json(row) for row in paper["final_outcomes"] if row["score"] is not None
