@@ -48,7 +48,8 @@ class BudgetConfig(BaseModel):
 
 class ExperimentCreate(BaseModel):
     name: str = Field(min_length=1, max_length=200)
-    mode: Literal["engineering_smoke", "research_pilot", "full_experiment"]
+    mode: Literal["engineering_smoke", "research_pilot", "stability_pilot", "full_experiment"]
+    stage: Literal["PILOT_0", "PILOT_1", "PILOT_2", "FULL_EXPERIMENT"] | None = None
     benchmark_version: str = Field(min_length=1)
     selected_model_ids: list[str] = Field(min_length=1)
     selected_harnesses: list[HarnessId] = Field(min_length=1)
@@ -61,7 +62,10 @@ class ExperimentCreate(BaseModel):
     global_concurrency: int = Field(4, ge=1, le=100)
     provider_limits: dict[str, RateLimitConfig]
     budget: BudgetConfig
+    budget_caps_confirmed: bool = False
+    cost_plan: dict[str, Any] | None = None
     pricing_acknowledged: bool = False
+    supersedes_experiment_id: str | None = None
 
     @model_validator(mode="after")
     def unique_matrix_axes(self) -> ExperimentCreate:
@@ -76,7 +80,7 @@ class ExperimentCreate(BaseModel):
 
 
 class StartConfirmation(BaseModel):
-    confirmation: Literal["START EXPERIMENT"]
+    confirmation: Literal["START EXPERIMENT", "START FULL PAPER EXPERIMENT"]
     preflight_id: str
 
 
@@ -86,6 +90,15 @@ class RetryConfirmation(BaseModel):
 
 class StopConfirmation(BaseModel):
     confirmation: Literal["STOP EXPERIMENT"]
+
+
+class SkipPilot2Confirmation(BaseModel):
+    confirmation: Literal["SKIP PILOT 2"]
+    reason: str = Field(min_length=10, max_length=2000)
+
+
+class FreezeBenchmarkConfirmation(BaseModel):
+    confirmation: Literal["FREEZE BENCHMARK v2"]
 
 
 class DiagnosticRequest(BaseModel):
@@ -105,11 +118,13 @@ class ToolCall(BaseModel):
     id: str
     arguments: dict[str, Any]
     call_id: str | None = None
+    provider_item_id: str | None = None
 
 
 class ProviderMessage(BaseModel):
     final_answer: str | None = None
     tool_calls: list[ToolCall] = Field(default_factory=list)
+    continuation_items: list[dict[str, Any]] = Field(default_factory=list)
     operational_plan: dict[str, Any] | None = None
     verification: dict[str, Any] | None = None
     usage: dict[str, int] = Field(default_factory=dict)

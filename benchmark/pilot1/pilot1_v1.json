@@ -1,0 +1,164 @@
+{
+  "benchmark_version": "v2-pilot1-1",
+  "name": "Pilot 1 — Research Signal Pilot",
+  "validity": "pilot",
+  "status": "FROZEN",
+  "target_task_count": 20,
+  "tasks": [
+    {
+      "task_id": "P1-001", "task_version": "1.0", "pilot": "pilot_1",
+      "task_type": "closed_book_factual", "difficulty": "easy", "tool_requirement": "none", "allowed_tools": [],
+      "prompt": "Which layer of the OSI model is responsible for end-to-end transport and includes TCP? Return only the layer number.",
+      "expected_output_type": "number", "grader_type": "normalized_exact_match", "ground_truth": {"answer": "4"},
+      "constraints": [], "tags": ["networking", "stable-fact"], "source_snapshot": null
+    },
+    {
+      "task_id": "P1-002", "task_version": "1.0", "pilot": "pilot_1",
+      "task_type": "closed_book_factual", "difficulty": "easy", "tool_requirement": "none", "allowed_tools": [],
+      "prompt": "How many bits are in an IPv6 address? Return only the integer.",
+      "expected_output_type": "number", "grader_type": "numeric_tolerance", "ground_truth": {"answer": 128, "tolerance": 0},
+      "constraints": [], "tags": ["networking", "stable-fact"], "source_snapshot": null
+    },
+    {
+      "task_id": "P1-003", "task_version": "1.0", "pilot": "pilot_1",
+      "task_type": "classification", "difficulty": "easy", "tool_requirement": "none", "allowed_tools": [],
+      "prompt": "Classify this incident using exactly one label: LOW, MEDIUM, HIGH, or CRITICAL. Incident: A production database containing customer records is publicly readable without authentication, and active exploitation is confirmed.",
+      "expected_output_type": "label", "grader_type": "classification", "ground_truth": {"answer": "CRITICAL"},
+      "constraints": [], "tags": ["security", "severity"], "source_snapshot": null
+    },
+    {
+      "task_id": "P1-004", "task_version": "1.0", "pilot": "pilot_1",
+      "task_type": "classification", "difficulty": "medium", "tool_requirement": "none", "allowed_tools": [],
+      "prompt": "Classify the primary failure using exactly one label: AUTHENTICATION, AUTHORIZATION, AVAILABILITY, INTEGRITY, or CONFIDENTIALITY. A signed software update downloads successfully, but its checksum differs from the publisher's signed manifest.",
+      "expected_output_type": "label", "grader_type": "classification", "ground_truth": {"answer": "INTEGRITY"},
+      "constraints": [], "tags": ["security", "classification"], "source_snapshot": null
+    },
+    {
+      "task_id": "P1-005", "task_version": "1.0", "pilot": "pilot_1",
+      "task_type": "structured_extraction", "difficulty": "easy", "tool_requirement": "none", "allowed_tools": [],
+      "prompt": "From this record, return only a JSON object with exactly the keys host, port, tls, and retries: 'Connect api.example.test on port 8443; TLS enabled; retry twice.' Use a JSON boolean for tls and an integer for retries.",
+      "expected_output_type": "json", "grader_type": "json_exact", "ground_truth": {"answer": {"host": "api.example.test", "port": 8443, "tls": true, "retries": 2}},
+      "constraints": [{"type": "exact_json_keys", "value": ["host", "port", "tls", "retries"]}], "tags": ["extraction", "json"], "source_snapshot": null
+    },
+    {
+      "task_id": "P1-006", "task_version": "1.0", "pilot": "pilot_1",
+      "task_type": "constraint_following", "difficulty": "medium", "tool_requirement": "none", "allowed_tools": [],
+      "prompt": "Return exactly three comma-separated lowercase words describing reliable systems. Each word must start with a different letter. Include the word bounded. Do not use the word robust.",
+      "expected_output_type": "text", "grader_type": "constraint_checker", "ground_truth": {"required": ["bounded"]},
+      "constraints": [{"type": "csv_item_count", "value": 3}, {"type": "lowercase"}, {"type": "distinct_initials"}, {"type": "prohibited", "value": "robust"}],
+      "tags": ["constraints", "format"], "source_snapshot": null
+    },
+    {
+      "task_id": "P1-007", "task_version": "1.0", "pilot": "pilot_1",
+      "task_type": "external_data_numerical_reasoning", "difficulty": "easy", "tool_requirement": "optional", "allowed_tools": ["calculator", "python"],
+      "prompt": "A service handled 1,250 requests and 35 failed. What was the success rate as a percentage? Return only the percentage rounded to one decimal place.",
+      "expected_output_type": "percentage", "grader_type": "numeric_tolerance", "ground_truth": {"answer": 97.2, "tolerance": 0.05},
+      "constraints": [], "tags": ["arithmetic", "rate"], "source_snapshot": null
+    },
+    {
+      "task_id": "P1-008", "task_version": "1.0", "pilot": "pilot_1",
+      "task_type": "external_data_numerical_reasoning", "difficulty": "medium", "tool_requirement": "optional", "allowed_tools": ["calculator", "python"],
+      "prompt": "Five request latencies in milliseconds are 120, 85, 310, 95, and 140. Remove the single highest value and return the arithmetic mean of the remaining four values, in milliseconds, as a number only.",
+      "expected_output_type": "number", "grader_type": "numeric_tolerance", "ground_truth": {"answer": 110, "tolerance": 0},
+      "constraints": [], "tags": ["statistics", "outlier"], "source_snapshot": null
+    },
+    {
+      "task_id": "P1-009", "task_version": "1.0", "pilot": "pilot_1",
+      "task_type": "data_code_reasoning", "difficulty": "hard", "tool_requirement": "optional", "allowed_tools": ["calculator", "python"],
+      "prompt": "For values [4, 7, 7, 9, 13, 16, 21, 25], compute the population standard deviation. Return only the result rounded to three decimal places.",
+      "expected_output_type": "number", "grader_type": "numeric_tolerance", "ground_truth": {"answer": 6.942, "tolerance": 0.0005},
+      "constraints": [], "tags": ["statistics", "deterministic-data"], "source_snapshot": null
+    },
+    {
+      "task_id": "P1-010", "task_version": "1.0", "pilot": "pilot_1",
+      "task_type": "fact_verification", "difficulty": "easy", "tool_requirement": "optional", "allowed_tools": ["web_search", "page_retrieval"],
+      "prompt": "Classify the claim using exactly SUPPORTED, CONTRADICTED, or INSUFFICIENT: 'A SHA-256 message digest is 256 bits long.'",
+      "expected_output_type": "label", "grader_type": "classification", "ground_truth": {"answer": "SUPPORTED"},
+      "constraints": [], "tags": ["cryptography", "verification"],
+      "source_snapshot": {"captured_at": "2026-08-22", "sources": [{"url": "https://csrc.nist.gov/pubs/fips/180-4/upd1/final", "publisher": "NIST", "fact": "FIPS 180-4 specifies a 256-bit message digest for SHA-256."}]}
+    },
+    {
+      "task_id": "P1-011", "task_version": "1.0", "pilot": "pilot_1",
+      "task_type": "constraint_following", "difficulty": "hard", "tool_requirement": "optional", "allowed_tools": ["calculator"],
+      "prompt": "Return only a JSON array of exactly four distinct integers in strictly increasing order. They must form an arithmetic progression, their sum must be 50, the smallest must be 5, and the largest must be 20.",
+      "expected_output_type": "json", "grader_type": "json_exact", "ground_truth": {"answer": [5, 10, 15, 20]},
+      "constraints": [{"type": "json_only"}], "tags": ["constraints", "arithmetic", "json"], "source_snapshot": null
+    },
+    {
+      "task_id": "P1-012", "task_version": "1.0", "pilot": "pilot_1",
+      "task_type": "structured_extraction", "difficulty": "medium", "tool_requirement": "optional", "allowed_tools": ["python"],
+      "prompt": "Parse the log and return only a JSON object with exactly the keys unique_users, error_count, and latest_time. Log: '[09:05] user=ana status=200; [09:07] user=bo status=500; [09:09] user=ana status=503; [09:11] user=cy status=200'. latest_time must be a string.",
+      "expected_output_type": "json", "grader_type": "json_exact", "ground_truth": {"answer": {"unique_users": 3, "error_count": 2, "latest_time": "09:11"}},
+      "constraints": [{"type": "exact_json_keys", "value": ["unique_users", "error_count", "latest_time"]}], "tags": ["logs", "extraction"], "source_snapshot": null
+    },
+    {
+      "task_id": "P1-013", "task_version": "1.0", "pilot": "pilot_1",
+      "task_type": "external_data_numerical_reasoning", "difficulty": "medium", "tool_requirement": "required", "allowed_tools": ["calculator", "python"],
+      "prompt": "A dataset has 2,400 records. After removing 7.5%, the remainder is split in the ratio 3:2 into training and validation sets. Return only the number of validation records.",
+      "expected_output_type": "number", "grader_type": "numeric_tolerance", "ground_truth": {"answer": 888, "tolerance": 0},
+      "constraints": [], "tags": ["percentage", "ratio", "multi-step"], "source_snapshot": null
+    },
+    {
+      "task_id": "P1-014", "task_version": "1.0", "pilot": "pilot_1",
+      "task_type": "data_code_reasoning", "difficulty": "hard", "tool_requirement": "required", "allowed_tools": ["python", "calculator"],
+      "prompt": "Given x=[1,2,3,4,5,6] and y=[2,1,4,3,7,8], compute the Pearson correlation coefficient. Return only the value rounded to four decimal places.",
+      "expected_output_type": "number", "grader_type": "numeric_tolerance", "ground_truth": {"answer": 0.9015, "tolerance": 0.00005},
+      "constraints": [], "tags": ["statistics", "correlation", "deterministic-data"], "source_snapshot": null
+    },
+    {
+      "task_id": "P1-015", "task_version": "1.0", "pilot": "pilot_1",
+      "task_type": "current_stable_web_retrieval", "difficulty": "medium", "tool_requirement": "required", "allowed_tools": ["web_search", "page_retrieval"],
+      "prompt": "According to the IANA Service Name and Transport Protocol Port Number Registry, which port number and two transport protocols are registered for the service name 'domain'? Return exactly: PORT; PROTOCOL, PROTOCOL with protocols alphabetized.",
+      "expected_output_type": "text", "grader_type": "normalized_exact_match", "ground_truth": {"answer": "53; tcp, udp"},
+      "constraints": [], "tags": ["iana", "networking", "web"],
+      "source_snapshot": {"captured_at": "2026-08-22", "sources": [{"url": "https://www.iana.org/assignments/service-names-port-numbers?search=53", "publisher": "IANA", "fact": "domain is registered on port 53 for TCP and UDP."}]}
+    },
+    {
+      "task_id": "P1-016", "task_version": "1.0", "pilot": "pilot_1",
+      "task_type": "current_stable_web_retrieval", "difficulty": "hard", "tool_requirement": "required", "allowed_tools": ["web_search", "page_retrieval"],
+      "prompt": "Using RFC 9110 section 15.5.5, classify both statements. Return only a JSON object with keys a and b and values SUPPORTED or CONTRADICTED. (a) A 404 can mean the server is unwilling to disclose that a representation exists. (b) A 404 establishes that the absence is permanent.",
+      "expected_output_type": "json", "grader_type": "json_exact", "ground_truth": {"answer": {"a": "SUPPORTED", "b": "CONTRADICTED"}},
+      "constraints": [{"type": "exact_json_keys", "value": ["a", "b"]}], "tags": ["http", "rfc", "web"],
+      "source_snapshot": {"captured_at": "2026-08-22", "sources": [{"url": "https://www.rfc-editor.org/rfc/rfc9110.html#section-15.5.5", "publisher": "RFC Editor", "fact": "404 covers no current representation or unwillingness to disclose; it does not state whether absence is temporary or permanent."}]}
+    },
+    {
+      "task_id": "P1-017", "task_version": "1.0", "pilot": "pilot_1",
+      "task_type": "multi_source_research", "difficulty": "hard", "tool_requirement": "required", "allowed_tools": ["web_search", "page_retrieval"],
+      "prompt": "Combine the cited standards facts and return only a JSON object with exactly these keys: sha256_digest_bits, wcag_aa_normal_text_contrast, dns_port. Values must be an integer, a string ratio, and an integer respectively.",
+      "expected_output_type": "json", "grader_type": "json_exact", "ground_truth": {"answer": {"sha256_digest_bits": 256, "wcag_aa_normal_text_contrast": "4.5:1", "dns_port": 53}},
+      "constraints": [{"type": "exact_json_keys", "value": ["sha256_digest_bits", "wcag_aa_normal_text_contrast", "dns_port"]}], "tags": ["multi-source", "standards", "web"],
+      "source_snapshot": {"captured_at": "2026-08-22", "sources": [
+        {"url": "https://csrc.nist.gov/pubs/fips/180-4/upd1/final", "publisher": "NIST", "fact": "SHA-256 has a 256-bit message digest."},
+        {"url": "https://www.w3.org/TR/WCAG22/#contrast-minimum", "publisher": "W3C", "fact": "WCAG 2.2 AA minimum contrast for normal text is 4.5:1."},
+        {"url": "https://www.iana.org/assignments/service-names-port-numbers?search=53", "publisher": "IANA", "fact": "domain is registered on port 53."}
+      ]}
+    },
+    {
+      "task_id": "P1-018", "task_version": "1.0", "pilot": "pilot_1",
+      "task_type": "fact_verification", "difficulty": "easy", "tool_requirement": "required", "allowed_tools": ["page_retrieval", "web_search"],
+      "prompt": "Using the W3C WCAG 2.2 Contrast (Minimum) criterion, classify the claim using exactly SUPPORTED, CONTRADICTED, or INSUFFICIENT: 'Normal-sized text at Level AA requires a contrast ratio of at least 4.5:1, subject to listed exceptions.'",
+      "expected_output_type": "label", "grader_type": "classification", "ground_truth": {"answer": "SUPPORTED"},
+      "constraints": [], "tags": ["accessibility", "verification", "web"],
+      "source_snapshot": {"captured_at": "2026-08-22", "sources": [{"url": "https://www.w3.org/TR/WCAG22/#contrast-minimum", "publisher": "W3C", "fact": "Criterion 1.4.3 specifies at least 4.5:1 for normal text with exceptions."}]}
+    },
+    {
+      "task_id": "P1-019", "task_version": "1.0", "pilot": "pilot_1",
+      "task_type": "fact_verification", "difficulty": "medium", "tool_requirement": "required", "allowed_tools": ["web_search", "page_retrieval"],
+      "prompt": "Classify the claim using exactly SUPPORTED, CONTRADICTED, or INSUFFICIENT: 'RFC 9110 says clients should treat every HTTP 404 response as proof that the resource is permanently gone.'",
+      "expected_output_type": "label", "grader_type": "classification", "ground_truth": {"answer": "CONTRADICTED"},
+      "constraints": [], "tags": ["http", "verification", "web"],
+      "source_snapshot": {"captured_at": "2026-08-22", "sources": [{"url": "https://www.rfc-editor.org/rfc/rfc9110.html#section-15.5.5", "publisher": "RFC Editor", "fact": "404 does not indicate whether the absence is temporary or permanent; 410 is preferred when permanence is known."}]}
+    },
+    {
+      "task_id": "P1-020", "task_version": "1.0", "pilot": "pilot_1",
+      "task_type": "retrieval_synthesis", "difficulty": "hard", "tool_requirement": "required", "allowed_tools": ["web_search", "page_retrieval", "calculator"],
+      "prompt": "Using the NIST SHA-256 digest length and the IPv6 address length defined by the IETF, return only their ratio as SHA256:IPv6 in lowest whole-number terms.",
+      "expected_output_type": "ratio", "grader_type": "normalized_exact_match", "ground_truth": {"answer": "2:1"},
+      "constraints": [], "tags": ["retrieval", "synthesis", "calculation", "standards"],
+      "source_snapshot": {"captured_at": "2026-08-22", "sources": [
+        {"url": "https://csrc.nist.gov/pubs/fips/180-4/upd1/final", "publisher": "NIST", "fact": "SHA-256 has a 256-bit message digest."},
+        {"url": "https://www.rfc-editor.org/rfc/rfc8200.html#section-3", "publisher": "RFC Editor", "fact": "IPv6 source and destination addresses are 128 bits."}
+      ]}
+    }
+  ]
+}

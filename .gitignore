@@ -17,9 +17,9 @@ frontend/vite.config.js
 frontend/vite.config.d.ts
 dist/
 build/
+*.egg-info/
 exports/
 tmp/
 logs/
 .DS_Store
 Thumbs.db
-

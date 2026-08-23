@@ -9,6 +9,7 @@ import json
 import math
 import operator
 import socket
+import statistics
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -66,6 +67,188 @@ def calculate(arguments: dict[str, Any]) -> dict[str, Any]:
     return {"expression": expression, "result": result}
 
 
+def _pearson(left: list[float], right: list[float]) -> float:
+    if len(left) != len(right) or len(left) < 2:
+        raise ToolError("INVALID_INPUT", "correlation requires equal-length numeric sequences with at least two values")
+    left_mean, right_mean = statistics.fmean(left), statistics.fmean(right)
+    numerator = sum((x - left_mean) * (y - right_mean) for x, y in zip(left, right, strict=True))
+    denominator = math.sqrt(
+        sum((x - left_mean) ** 2 for x in left) * sum((y - right_mean) ** 2 for y in right)
+    )
+    if denominator == 0:
+        raise ToolError("CALCULATION_ERROR", "correlation is undefined for a constant sequence")
+    return numerator / denominator
+
+
+class _BoundedPython:
+    """Evaluate a deliberately small, side-effect-free numeric Python subset."""
+
+    MAX_NODES = 256
+    MAX_COLLECTION = 1_000
+    MODULES = {"math", "statistics", "numpy"}
+
+    def __init__(self) -> None:
+        self.environment: dict[str, Any] = {}
+        self.last_value: Any = None
+
+    @staticmethod
+    def _numbers(value: Any) -> list[float]:
+        if not isinstance(value, (list, tuple)) or not 1 <= len(value) <= _BoundedPython.MAX_COLLECTION:
+            raise ToolError("INVALID_INPUT", "numeric functions require a bounded non-empty list or tuple")
+        if not all(isinstance(item, (int, float)) and not isinstance(item, bool) for item in value):
+            raise ToolError("INVALID_INPUT", "numeric sequences may contain only numbers")
+        result = [float(item) for item in value]
+        if not all(math.isfinite(item) for item in result):
+            raise ToolError("NON_FINITE_RESULT", "numeric inputs must be finite")
+        return result
+
+    @staticmethod
+    def _invalid() -> Any:
+        raise ToolError("INVALID_INPUT", "unsupported value for bounded Python function")
+
+    def _function(self, name: str) -> Callable[..., Any]:
+        def sequence(function: Callable[[list[float]], Any]) -> Callable[..., Any]:
+            return lambda value, **_: function(self._numbers(value))
+
+        functions: dict[str, Callable[..., Any]] = {
+            "abs": abs,
+            "round": round,
+            "print": lambda value: value,
+            "len": lambda value: len(value) if isinstance(value, (str, list, tuple, set, dict)) else self._invalid(),
+            "sum": sequence(sum),
+            "min": sequence(min),
+            "max": sequence(max),
+            "mean": sequence(statistics.fmean),
+            "median": sequence(statistics.median),
+            "pstdev": sequence(statistics.pstdev),
+            "stdev": sequence(statistics.stdev),
+            "pvariance": sequence(statistics.pvariance),
+            "variance": sequence(statistics.variance),
+            "set": lambda value: set(value) if isinstance(value, (str, list, tuple, set)) and len(value) <= self.MAX_COLLECTION else self._invalid(),
+            "list": lambda value: list(value) if isinstance(value, (str, list, tuple, set)) and len(value) <= self.MAX_COLLECTION else self._invalid(),
+            "sqrt": math.sqrt,
+            "log": math.log,
+            "log10": math.log10,
+            "correlation": lambda left, right, **_: _pearson(self._numbers(left), self._numbers(right)),
+            "corr": lambda left, right, **_: _pearson(self._numbers(left), self._numbers(right)),
+            "pearson": lambda left, right, **_: _pearson(self._numbers(left), self._numbers(right)),
+            "array": lambda value, **_: self._numbers(value),
+            "std": lambda value, ddof=0, **_: (
+                statistics.pstdev(self._numbers(value)) if ddof == 0 else statistics.stdev(self._numbers(value))
+            ),
+            "corrcoef": lambda left, right, **_: (
+                lambda coefficient: [[1.0, coefficient], [coefficient, 1.0]]
+            )(_pearson(self._numbers(left), self._numbers(right))),
+        }
+        if name not in functions:
+            raise ToolError("UNSAFE_EXPRESSION", f"Function {name} is not available in bounded Python")
+        return functions[name]
+
+    def _call_name(self, node: ast.AST) -> str:
+        if isinstance(node, ast.Name):
+            value = self.environment.get(node.id)
+            return value[1] if isinstance(value, tuple) and value[:1] == ("function",) else node.id
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            module = self.environment.get(node.value.id)
+            if isinstance(module, str) and module in self.MODULES:
+                return node.attr
+        raise ToolError("UNSAFE_EXPRESSION", "Only allow-listed numeric functions may be called")
+
+    def evaluate(self, node: ast.AST) -> Any:
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float, str, bool, type(None))):
+            return node.value
+        if isinstance(node, ast.Name) and node.id in self.environment:
+            return self.environment[node.id]
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            values = [self.evaluate(item) for item in node.elts]
+            if len(values) > self.MAX_COLLECTION:
+                raise ToolError("EXPRESSION_LIMIT", "Collection exceeds the safe bound")
+            return values if isinstance(node, ast.List) else tuple(values) if isinstance(node, ast.Tuple) else set(values)
+        if isinstance(node, ast.Dict):
+            if len(node.keys) > self.MAX_COLLECTION:
+                raise ToolError("EXPRESSION_LIMIT", "Dictionary exceeds the safe bound")
+            return {self.evaluate(key): self.evaluate(value) for key, value in zip(node.keys, node.values, strict=True)}
+        if isinstance(node, ast.BinOp) and type(node.op) in _BINARY:
+            left, right = self.evaluate(node.left), self.evaluate(node.right)
+            if not isinstance(left, (int, float)) or not isinstance(right, (int, float)):
+                raise ToolError("UNSAFE_EXPRESSION", "Arithmetic operands must be numeric")
+            if isinstance(node.op, ast.Pow) and abs(right) > 100:
+                raise ToolError("EXPRESSION_LIMIT", "Exponent is outside the safe bound")
+            return _BINARY[type(node.op)](left, right)
+        if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY:
+            value = self.evaluate(node.operand)
+            if not isinstance(value, (int, float)):
+                raise ToolError("UNSAFE_EXPRESSION", "Unary operands must be numeric")
+            return _UNARY[type(node.op)](value)
+        if isinstance(node, ast.Call):
+            if any(keyword.arg is None for keyword in node.keywords):
+                raise ToolError("UNSAFE_EXPRESSION", "Expanded keyword arguments are not permitted")
+            function = self._function(self._call_name(node.func))
+            return function(
+                *(self.evaluate(argument) for argument in node.args),
+                **{keyword.arg: self.evaluate(keyword.value) for keyword in node.keywords},
+            )
+        if isinstance(node, ast.Subscript):
+            value, index = self.evaluate(node.value), self.evaluate(node.slice)
+            if isinstance(index, tuple) and all(isinstance(item, int) for item in index):
+                try:
+                    for item in index:
+                        value = value[item]
+                    return value
+                except (IndexError, KeyError, TypeError) as exc:
+                    raise ToolError("CALCULATION_ERROR", "Index is outside the available data") from exc
+            if not isinstance(value, (list, tuple, dict, str)) or not isinstance(index, (int, str)):
+                raise ToolError("UNSAFE_EXPRESSION", "Only bounded indexing is permitted")
+            try:
+                return value[index]
+            except (IndexError, KeyError) as exc:
+                raise ToolError("CALCULATION_ERROR", "Index is outside the available data") from exc
+        raise ToolError("UNSAFE_EXPRESSION", f"Python construct {type(node).__name__} is not permitted")
+
+    def execute(self, tree: ast.Module) -> Any:
+        if sum(1 for _ in ast.walk(tree)) > self.MAX_NODES:
+            raise ToolError("EXPRESSION_LIMIT", "Program exceeds the safe syntax-tree bound")
+        for statement in tree.body:
+            if isinstance(statement, ast.Import):
+                for alias in statement.names:
+                    if alias.name not in self.MODULES:
+                        raise ToolError("UNSAFE_EXPRESSION", f"Import {alias.name} is not permitted")
+                    self.environment[alias.asname or alias.name] = alias.name
+            elif isinstance(statement, ast.ImportFrom):
+                if statement.module not in self.MODULES or statement.level:
+                    raise ToolError("UNSAFE_EXPRESSION", "Only allow-listed numeric imports are permitted")
+                for alias in statement.names:
+                    self._function(alias.name)
+                    self.environment[alias.asname or alias.name] = ("function", alias.name)
+            elif isinstance(statement, ast.Assign) and len(statement.targets) == 1 and isinstance(statement.targets[0], ast.Name):
+                self.last_value = self.evaluate(statement.value)
+                self.environment[statement.targets[0].id] = self.last_value
+            elif isinstance(statement, ast.Expr):
+                self.last_value = self.evaluate(statement.value)
+            else:
+                raise ToolError("UNSAFE_EXPRESSION", "Only imports, simple assignments, and numeric expressions are permitted")
+        return self.last_value
+
+
+def bounded_python(arguments: dict[str, Any]) -> dict[str, Any]:
+    expression = arguments.get("expression")
+    if not isinstance(expression, str) or not expression.strip() or len(expression) > 2_000:
+        raise ToolError("INVALID_INPUT", "expression must be a non-empty string of at most 2000 characters")
+    try:
+        result = _BoundedPython().execute(ast.parse(expression, mode="exec"))
+    except (SyntaxError, ZeroDivisionError, OverflowError, TypeError, ValueError, statistics.StatisticsError) as exc:
+        raise ToolError("CALCULATION_ERROR", str(exc)) from exc
+    if isinstance(result, float) and not math.isfinite(result):
+        raise ToolError("NON_FINITE_RESULT", "Result must be finite")
+    def serializable(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {str(key): serializable(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple, set)):
+            return [serializable(item) for item in value]
+        return value
+    return {"expression": expression, "result": serializable(result)}
+
+
 def validate_public_url(url: str, resolver: Callable[..., Any] = socket.getaddrinfo) -> str:
     parsed = urlsplit(url)
     if parsed.scheme not in {"http", "https"}: raise ToolError("URL_SCHEME_BLOCKED", "Only HTTP and HTTPS URLs are permitted")
@@ -108,17 +291,23 @@ class WebRetriever:
                         if response.status_code >= 400: raise ToolError("HTTP_ERROR", f"Retrieval returned HTTP {response.status_code}")
                         content_type = response.headers.get("content-type", "").split(";", 1)[0].lower()
                         if content_type not in {"text/html", "text/plain", "application/xhtml+xml"}: raise ToolError("CONTENT_TYPE_BLOCKED", f"Unsupported content type: {content_type}")
-                        chunks, size = [], 0
+                        chunks, size, byte_truncated = [], 0, False
                         for chunk in response.iter_bytes():
-                            size += len(chunk)
-                            if size > self.max_bytes: raise ToolError("RESPONSE_TOO_LARGE", "Page exceeds the configured response-size limit")
-                            chunks.append(chunk)
+                            remaining = self.max_bytes - size
+                            if remaining <= 0:
+                                byte_truncated = True
+                                break
+                            chunks.append(chunk[:remaining])
+                            size += min(len(chunk), remaining)
+                            if len(chunk) > remaining:
+                                byte_truncated = True
+                                break
                         encoding = response.encoding or "utf-8"; raw = b"".join(chunks).decode(encoding, errors="replace")
                         if content_type == "text/plain": text = raw
                         else:
                             parser = TextExtractor(); parser.feed(raw); text = " ".join(parser.parts)
                         normalized = " ".join(html.unescape(text).split())[: self.max_chars]
-                        return {"url": str(response.url), "content_type": content_type, "text": normalized, "truncated": len(normalized) >= self.max_chars}
+                        return {"url": str(response.url), "content_type": content_type, "text": normalized, "truncated": byte_truncated or len(normalized) >= self.max_chars}
                 raise ToolError("REDIRECT_LIMIT", "Page exceeded the redirect limit")
         except httpx.TimeoutException as exc: raise ToolError("RETRIEVAL_TIMEOUT", "Page retrieval timed out") from exc
         except httpx.TransportError as exc: raise ToolError("RETRIEVAL_FAILED", "Page retrieval failed") from exc
@@ -239,11 +428,13 @@ class SearXNGSearchProvider(SearchProvider):
             elif existing["url"].startswith("http://") and normalized.startswith("https://"):
                 deduplicated[dedupe_key] = result
         results = [deduplicated[key] for key in order][:count]
-        if not results:
-            raise ToolError("SEARXNG_NO_RESULTS", "SearXNG returned no usable public search results.", infrastructure=True)
         return {
             "query": query.strip(), "provider": "searxng", "results": results,
-            "metadata": {"unresponsive_engines": payload.get("unresponsive_engines", [])},
+            "metadata": {
+                "unresponsive_engines": payload.get("unresponsive_engines", []),
+                "no_results": not results,
+                "message": "No usable public search results were returned." if not results else None,
+            },
         }
 
     def health(self) -> dict[str, Any]:
@@ -284,6 +475,8 @@ def unavailable(tool_id: str) -> Callable[[dict[str, Any]], dict[str, Any]]:
 
 
 class ToolRegistry:
+    VERSION = "tools-v3.2"
+
     def __init__(self, *, search_provider: str | None = "searxng", searxng_base_url: str = "http://localhost:8080", searxng_language: str = "en", searxng_safesearch: int = 0, searxng_version: str = "unknown", searxng_engines: tuple[str, ...] = (), user_agent: str = "HarnessShift/3.0", timeout: float = 15, search_timeout: float = 10, max_search_results: int = 5, max_chars_per_page: int = 12000, max_response_bytes: int = 2_000_000, search_http_get: Callable[..., Any] = httpx.get, search_url_validator: Callable[[str], str] = validate_public_url):
         object_schema = lambda name: {"type": "object", "properties": {name: {"type": "string"}}, "required": [name], "additionalProperties": False}
         search = SearXNGSearchProvider(searxng_base_url, search_timeout, max_search_results, user_agent, searxng_language, searxng_safesearch, searxng_version, searxng_engines, search_http_get, search_url_validator)
@@ -293,7 +486,11 @@ class ToolRegistry:
         retriever = WebRetriever(timeout, max_response_bytes, max_chars_per_page, user_agent)
         self.tools = {
             "calculator": ToolSpec("calculator", "Evaluate bounded arithmetic", object_schema("expression"), 2, calculate),
-            "python": ToolSpec("python", "Evaluate a restricted numeric expression without host access", object_schema("expression"), 2, calculate),
+            "python": ToolSpec(
+                "python",
+                "Run bounded numeric Python with no host/network access. Use only literals, lists, simple assignments, arithmetic, and allow-listed math/statistics/numpy calls such as statistics.pstdev(x), np.std(x), or np.corrcoef(x,y)[0,1]. Do not use loops, comprehensions, lambdas, user-defined functions, string processing, or imports other than math, statistics, and numpy.",
+                object_schema("expression"), 2, bounded_python,
+            ),
             "web_search": ToolSpec("web_search", "Read-only bounded SearXNG discovery", object_schema("query"), search_timeout, search.search, self.search_enabled),
             "page_retrieval": ToolSpec("page_retrieval", "SSRF-protected read-only webpage retrieval", object_schema("url"), timeout, retriever.retrieve, True),
             "local_retrieval": ToolSpec("local_retrieval", "Read-only benchmark document search", object_schema("query"), 5, unavailable("local_retrieval"), False),

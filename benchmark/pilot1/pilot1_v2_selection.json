@@ -1,0 +1,25 @@
+{
+  "benchmark_version": "v2-pilot1-2",
+  "name": "Pilot 1 — Research Signal Pilot (600-run selection)",
+  "status": "FROZEN",
+  "source_benchmark": "v2-pilot1-1",
+  "selected_before_execution": true,
+  "selection_policy": "Pre-registered 15-task subset preserving all six no-tool baselines, five optional-tool tasks, four required-tool tasks, and exactly five easy, five medium, and five hard tasks.",
+  "tasks": [
+    {"task_id": "P1-001", "selection_reason": "Easy no-tool factual baseline."},
+    {"task_id": "P1-002", "selection_reason": "Easy no-tool factual baseline."},
+    {"task_id": "P1-003", "selection_reason": "Easy no-tool classification."},
+    {"task_id": "P1-004", "selection_reason": "Medium no-tool classification."},
+    {"task_id": "P1-005", "selection_reason": "Easy no-tool structured extraction."},
+    {"task_id": "P1-006", "selection_reason": "Medium no-tool constraint following."},
+    {"task_id": "P1-007", "selection_reason": "Easy optional-tool arithmetic."},
+    {"task_id": "P1-008", "selection_reason": "Medium optional-tool numerical reasoning."},
+    {"task_id": "P1-009", "selection_reason": "Hard optional-tool statistical reasoning."},
+    {"task_id": "P1-011", "selection_reason": "Hard optional-tool constraint following."},
+    {"task_id": "P1-012", "selection_reason": "Medium optional-tool extraction and code reasoning."},
+    {"task_id": "P1-014", "selection_reason": "Hard required-tool data reasoning."},
+    {"task_id": "P1-016", "selection_reason": "Hard required web evidence reconciliation."},
+    {"task_id": "P1-017", "selection_reason": "Hard required multi-source research."},
+    {"task_id": "P1-019", "selection_reason": "Medium required fact verification."}
+  ]
+}

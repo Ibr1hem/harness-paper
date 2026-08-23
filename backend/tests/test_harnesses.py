@@ -6,7 +6,7 @@ import pytest
 
 from backend.domain import HarnessId
 from backend.harnesses import HarnessRuntime, parse_structured_response
-from backend.providers import MockProvider, ProviderAdapter, ProviderError, ProviderMessage
+from backend.providers import MockProvider, ProviderAdapter, ProviderMessage
 from backend.scheduler import ProviderScheduler
 from backend.schemas import HarnessLimits, RateLimitConfig, ToolCall
 from backend.tools import ToolRegistry
@@ -81,11 +81,13 @@ class WrongStructuredShapeProvider(MockProvider):
 
 
 @pytest.mark.parametrize("encoded_value", ["42", "[]", "null", '"not an object"'])
-async def test_wrong_verification_shape_remains_inspectable_failure(encoded_value):
-    with pytest.raises(ProviderError) as captured:
-        await _run(HarnessId.H3, WrongStructuredShapeProvider('"needs_correction"', encoded_value))
-    assert captured.value.code == "INVALID_STRUCTURED_OUTPUT"
-    assert captured.value.message == "Verification must be a JSON object"
+async def test_wrong_verification_shape_is_normalized_and_inspectable(encoded_value):
+    result, events, _ = await _run(
+        HarnessId.H3, WrongStructuredShapeProvider('"needs_correction"', encoded_value),
+    )
+    assert result.final_answer
+    assert result.verification == {"valid": True, "issues": [], "needs_correction": False}
+    assert any(kind == "verification_normalized" for kind, _, _ in events)
 
 
 @pytest.mark.parametrize("encoded_value", ["42", "[]", "null", '"not an object"', "not JSON at all"])
@@ -137,15 +139,140 @@ class ToolLoopProvider(MockProvider):
 
 
 async def test_tool_limit_is_an_observation_not_an_infinite_loop():
-    with pytest.raises(Exception, match="Tool call limit exceeded"):
-        await _run(HarnessId.H1, ToolLoopProvider("openai"))
+    result, events, _ = await _run(HarnessId.H1, ToolLoopProvider("openai"))
+    assert result.final_answer == HarnessRuntime.FALLBACK_ANSWER
+    assert result.tool_calls == 2
+    assert any(kind == "bounded_finalization" for kind, _, _ in events)
+
+
+class FailedToolThenAnswerProvider(MockProvider):
+    def __init__(self):
+        super().__init__("openai")
+        self.followup_messages = []
+
+    async def generate(self, **kwargs):
+        if any(message.get("type") == "function_call_output" for message in kwargs["messages"]):
+            self.followup_messages = kwargs["messages"]
+            return ProviderMessage(final_answer="4", usage={})
+        return ProviderMessage(
+            tool_calls=[ToolCall(id="calculator", call_id="failed_call", arguments={"expression": "1/0"})],
+            usage={},
+        )
+
+
+async def test_failed_tool_output_keeps_matching_assistant_function_call():
+    provider = FailedToolThenAnswerProvider()
+    result, _, evidence = await _run(HarnessId.H1, provider)
+    assert result.final_answer == "4"
+    paired = [message for message in provider.followup_messages if message.get("call_id") == "failed_call"]
+    assert [message["type"] for message in paired] == ["function_call", "function_call_output"]
+    assert evidence[0][3]["code"] == "CALCULATION_ERROR"
+
+
+class AnswerWithMalformedToolProvider(MockProvider):
+    async def generate(self, **kwargs):
+        self.calls += 1
+        return ProviderMessage(
+            final_answer="usable answer",
+            tool_calls=[ToolCall(id="bad tool,name\n", call_id="bad", arguments={})],
+            usage={},
+        )
+
+
+async def test_usable_answer_with_invalid_tool_is_preserved_without_continuation():
+    provider = AnswerWithMalformedToolProvider("openai")
+    result, events, evidence = await _run(HarnessId.H1, provider)
+    assert result.final_answer == "usable answer"
+    assert provider.calls == 1
+    assert evidence[0][3]["code"] == "MALFORMED_TOOL_NAME"
+    assert any(metadata.get("provider_continuation_suppressed") for _, _, metadata in events)
+
+
+class ReasoningToolContinuationProvider(MockProvider):
+    def __init__(self):
+        super().__init__("openai")
+        self.followup_messages = []
+
+    async def generate(self, **kwargs):
+        if any(message.get("type") == "function_call_output" for message in kwargs["messages"]):
+            self.followup_messages = kwargs["messages"]
+            return ProviderMessage(final_answer="4", usage={})
+        return ProviderMessage(
+            tool_calls=[ToolCall(
+                id="calculator", call_id="reasoning_call", provider_item_id="fc_native",
+                arguments={"expression": "2+2"},
+            )],
+            continuation_items=[
+                {"provider": "openai", "item": {
+                    "type": "reasoning", "id": "rs_native", "summary": [],
+                    "encrypted_content": "opaque",
+                }},
+                {"provider": "openai", "item": {
+                    "type": "function_call", "id": "fc_native", "call_id": "reasoning_call",
+                    "name": "calculator", "arguments": '{"expression":"2+2"}', "status": "completed",
+                }},
+            ],
+            usage={},
+        )
+
+
+async def test_tool_loop_preserves_reasoning_and_native_call_before_tool_output():
+    provider = ReasoningToolContinuationProvider()
+    result, _, _ = await _run(HarnessId.H1, provider)
+    assert result.final_answer == "4"
+    transcript = [
+        message for message in provider.followup_messages
+        if message.get("type") in {"provider_output_item", "function_call", "function_call_output"}
+    ]
+    assert [message["type"] for message in transcript] == [
+        "provider_output_item", "provider_output_item", "function_call_output",
+    ]
+    assert transcript[0]["item"]["id"] == "rs_native"
+    assert transcript[1]["item"]["id"] == "fc_native"
+    assert transcript[2]["call_id"] == "reasoning_call"
+
+
+class CorrectiveToolProvider(MockProvider):
+    def __init__(self):
+        super().__init__("openai")
+        self.step = 0
+
+    async def generate(self, **kwargs):
+        self.step += 1
+        if self.step == 1:
+            return ProviderMessage(final_answer="3", usage={})
+        if self.step == 2:
+            value = {"valid": False, "issues": ["calculation"], "needs_correction": True}
+            return ProviderMessage(final_answer=json.dumps(value), verification=value, usage={})
+        if self.step == 3:
+            return ProviderMessage(
+                tool_calls=[ToolCall(id="calculator", call_id="correction", arguments={"expression": "2+2"})],
+                usage={},
+            )
+        return ProviderMessage(final_answer="4", usage={})
+
+
+async def test_h3_allows_one_bounded_corrective_tool_round():
+    result, _, evidence = await _run(HarnessId.H3, CorrectiveToolProvider())
+    assert result.draft == "3"
+    assert result.final_answer == "4"
+    assert result.tool_calls == 1
+    assert evidence[0][2]["result"] == 4
+
+
+def test_bounded_python_supports_statistics_and_numpy_style_correlation():
+    tools = ToolRegistry()
+    deviation, _ = tools.execute("python", {"expression": "import statistics\nx=[4,7,7,9,13,16,21,25]\nstatistics.pstdev(x)"})
+    correlation, _ = tools.execute("python", {"expression": "import numpy as np\nx=[1,2,3,4,5,6]\ny=[2,1,4,3,7,8]\nprint(np.corrcoef(x,y)[0,1])"})
+    assert deviation["result"] == pytest.approx(6.9417216885)
+    assert correlation["result"] == pytest.approx(0.9014600868)
 
 
 class InventedToolThenAnswerProvider(MockProvider):
     async def generate(self, **kwargs):
-        if any(message.get("type") == "function_call_output" for message in kwargs["messages"]):
-            return ProviderMessage(final_answer="391", usage={})
         prompt = str(kwargs["messages"][-1].get("content", ""))
+        if prompt.startswith("The bounded tool/reasoning phase is complete"):
+            return ProviderMessage(final_answer="391", usage={})
         if prompt.startswith("Return only one valid JSON object"):
             return await super().generate(**kwargs)
         return ProviderMessage(tool_calls=[ToolCall(id="evaluate", arguments={"expression": "17*23"})], usage={})

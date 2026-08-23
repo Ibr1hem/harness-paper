@@ -12,7 +12,7 @@ def test_critical_create_lock_preflight_flow(tmp_path: Path):
     app = create_app(Settings(tmp_path / "api.sqlite3", "mock", ("http://test",), tmp_path / "exports"))
     with TestClient(app) as client:
         models = client.get("/api/models").json()
-        tasks = client.get("/api/tasks").json()
+        tasks = client.get("/api/tasks", params={"benchmark_version": "v2-fixture-1"}).json()
         payload = {
             "name": "API test", "mode": "engineering_smoke", "benchmark_version": "v2-fixture-1",
             "selected_model_ids": [models[0]["model_id"]], "selected_harnesses": ["H0"],

@@ -19,12 +19,18 @@ HARNESS_LABELS = {
 
 
 class ExperimentStatus(StrEnum):
+    BLOCKED = "BLOCKED"
+    NOT_READY = "NOT_READY"
+    READY = "READY"
     DRAFT = "DRAFT"
     LOCKED = "LOCKED"
     RUNNING = "RUNNING"
     PAUSED = "PAUSED"
     STOPPED = "STOPPED"
     COMPLETED = "COMPLETED"
+    COMPLETED_WITH_WARNINGS = "COMPLETED_WITH_WARNINGS"
+    FAILED = "FAILED"
+    SKIPPED = "SKIPPED"
 
 
 class RunStatus(StrEnum):
@@ -65,4 +71,3 @@ class FailureType(StrEnum):
     TOOL_INFRASTRUCTURE = "tool_infrastructure"
     GRADER = "grader"
     CONFIGURATION = "configuration"
-

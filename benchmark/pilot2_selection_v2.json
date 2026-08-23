@@ -1,0 +1,20 @@
+{
+  "benchmark_version": "v2-pilot2-2",
+  "name": "Pilot 2 — Frozen Stability Subset (two repetitions)",
+  "status": "FROZEN",
+  "source_pilot": "v2-pilot1-2",
+  "selected_before_pilot2_execution": true,
+  "selection_policy": "Pre-registered ten-task replication subset spanning no-tool, optional-tool, and required-tool tasks. Two repetitions retain repeated observations while reducing the pilot from 1200 to 800 runs.",
+  "tasks": [
+    {"task_id": "P1-002", "selection_reason": "Easy no-tool stable factual baseline."},
+    {"task_id": "P1-004", "selection_reason": "Medium no-tool technical classification."},
+    {"task_id": "P1-006", "selection_reason": "Medium no-tool multi-constraint behavior."},
+    {"task_id": "P1-007", "selection_reason": "Easy optional-tool arithmetic baseline."},
+    {"task_id": "P1-009", "selection_reason": "Hard optional-tool statistical reasoning."},
+    {"task_id": "P1-011", "selection_reason": "Hard optional-tool constraint following."},
+    {"task_id": "P1-012", "selection_reason": "Medium optional-tool structured extraction."},
+    {"task_id": "P1-014", "selection_reason": "Hard required-tool data reasoning."},
+    {"task_id": "P1-016", "selection_reason": "Hard required web evidence reconciliation."},
+    {"task_id": "P1-019", "selection_reason": "Medium required fact verification."}
+  ]
+}

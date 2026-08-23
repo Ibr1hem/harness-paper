@@ -61,6 +61,7 @@ def provider_error(response: httpx.Response) -> ProviderError:
 
 
 class ProviderAdapter(abc.ABC):
+    CONTRACT_VERSION = "providers-v3.2.2"
     provider_id: str
 
     @abc.abstractmethod
@@ -68,6 +69,28 @@ class ProviderAdapter(abc.ABC):
 
     @abc.abstractmethod
     async def health(self, selected_models: list[str]) -> dict[str, Any]: ...
+
+
+def provider_continuation_messages(message: ProviderMessage) -> list[dict[str, Any]]:
+    """Return a complete provider-native assistant transcript for tool-result continuation."""
+    transcript = [
+        {"type": "provider_output_item", **entry}
+        for entry in message.continuation_items
+    ]
+    native_call_ids = {
+        str(entry.get("item", {}).get("call_id"))
+        for entry in message.continuation_items
+        if isinstance(entry.get("item"), dict) and entry["item"].get("type") == "function_call"
+    }
+    for call in message.tool_calls:
+        call_id = call.call_id or "provider_call"
+        if call_id not in native_call_ids:
+            transcript.append({
+                "type": "function_call", "call_id": call_id,
+                "provider_item_id": call.provider_item_id, "name": call.id,
+                "arguments": json.dumps(call.arguments),
+            })
+    return transcript
 
 
 class HTTPProvider(ProviderAdapter):
@@ -113,26 +136,94 @@ class OpenAIProviderAdapter(HTTPProvider):
 
     @staticmethod
     def normalize(data: dict[str, Any], request_id: str | None = None) -> ProviderMessage:
-        calls, texts = [], []
-        for item in data.get("output", []):
+        if not isinstance(data, dict):
+            raise ProviderError(
+                "OpenAI returned a non-object response", "MALFORMED_PROVIDER_RESPONSE",
+                retryable=True, metadata={"request_id": request_id},
+            )
+        status = data.get("status")
+        if status == "failed" or data.get("error"):
+            error = data.get("error") or {}
+            raise ProviderError(
+                error.get("message", "OpenAI response failed") if isinstance(error, dict) else str(error),
+                "PROVIDER_RESPONSE_FAILED", retryable=True,
+                metadata={"request_id": request_id, "response_id": data.get("id"), "status": status},
+            )
+        output = data.get("output")
+        if not isinstance(output, list):
+            raise ProviderError(
+                "OpenAI returned a response without a valid output array",
+                "MALFORMED_PROVIDER_RESPONSE", retryable=True,
+                metadata={"request_id": request_id, "response_id": data.get("id"), "response_shape": sorted(data)},
+            )
+        calls, texts, continuation_items = [], [], []
+        for item in output:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") in {"reasoning", "function_call"}:
+                continuation_items.append({"provider": "openai", "item": dict(item)})
             if item.get("type") == "function_call":
                 try:
                     arguments = json.loads(item.get("arguments", "{}"))
-                except json.JSONDecodeError as exc:
-                    raise ProviderError("Malformed OpenAI tool call", "MALFORMED_TOOL_CALL") from exc
-                calls.append({"id": item["name"], "call_id": item.get("call_id"), "arguments": arguments})
+                    name = item["name"]
+                except (KeyError, TypeError, json.JSONDecodeError) as exc:
+                    raise ProviderError("Malformed OpenAI tool call", "MALFORMED_TOOL_CALL", retryable=True) from exc
+                calls.append({
+                    "id": name, "call_id": item.get("call_id"),
+                    "provider_item_id": item.get("id"), "arguments": arguments,
+                })
             elif item.get("type") == "message":
-                texts.extend(part.get("text", "") for part in item.get("content", []) if part.get("type") == "output_text")
+                content = item.get("content") or []
+                if isinstance(content, list):
+                    texts.extend(
+                        part.get("text", "") for part in content
+                        if isinstance(part, dict) and part.get("type") == "output_text"
+                    )
         usage = data.get("usage") or {}
+        if not isinstance(usage, dict):
+            usage = {}
+        incomplete = data.get("incomplete_details") or {}
         return ProviderMessage(
             final_answer=data.get("output_text") or "".join(texts) or None, tool_calls=calls,
+            continuation_items=continuation_items,
             usage={"input_tokens": usage.get("input_tokens", 0), "output_tokens": usage.get("output_tokens", 0), "total_tokens": usage.get("total_tokens", usage.get("input_tokens", 0) + usage.get("output_tokens", 0))},
-            provider_metadata={"request_id": request_id, "response_id": data.get("id"), "model_id": data.get("model"), "status": data.get("status"), "provider": "openai"},
+            provider_metadata={
+                "request_id": request_id, "response_id": data.get("id"), "model_id": data.get("model"),
+                "status": status, "incomplete_reason": incomplete.get("reason") if isinstance(incomplete, dict) else None,
+                "continuation_item_types": [entry["item"].get("type") for entry in continuation_items],
+                "provider": "openai",
+            },
         )
 
     async def generate(self, *, model_id: str, messages: list[dict[str, Any]], max_tokens: int, temperature: float, seed: int | None, tools: list[dict[str, Any]] | None = None) -> ProviderMessage:
-        input_items = [message if message.get("type") in {"function_call", "function_call_output"} else {"role": message["role"], "content": message["content"]} for message in messages]
-        payload: dict[str, Any] = {"model": model_id, "input": input_items, "max_output_tokens": max_tokens}
+        input_items = []
+        for message in messages:
+            if message.get("type") == "provider_output_item":
+                if message.get("provider") != "openai" or not isinstance(message.get("item"), dict):
+                    raise ProviderError("Invalid provider continuation item", "INVALID_PROVIDER_TRANSCRIPT", permanent=True)
+                item = message["item"]
+                if item.get("type") not in {"reasoning", "function_call"}:
+                    raise ProviderError("Unsupported OpenAI continuation item", "INVALID_PROVIDER_TRANSCRIPT", permanent=True)
+                input_items.append(item)
+            elif message.get("type") == "function_call":
+                item = {
+                    "type": "function_call", "call_id": message["call_id"],
+                    "name": message["name"], "arguments": message["arguments"],
+                }
+                if message.get("provider_item_id"):
+                    item["id"] = message["provider_item_id"]
+                input_items.append(item)
+            elif message.get("type") == "function_call_output":
+                input_items.append({
+                    "type": "function_call_output", "call_id": message["call_id"],
+                    "output": message["output"],
+                })
+            else:
+                input_items.append({"role": message["role"], "content": message["content"]})
+        payload: dict[str, Any] = {
+            "model": model_id, "input": input_items, "max_output_tokens": max_tokens,
+            "include": ["reasoning.encrypted_content"],
+        }
         if tools:
             payload["tools"] = [{"type": "function", **tool, "strict": True} for tool in tools]
         response = await self.request("POST", "/responses", json=payload)
@@ -145,20 +236,54 @@ class OpenRouterProviderAdapter(HTTPProvider):
 
     @staticmethod
     def normalize(data: dict[str, Any], requested_model: str, request_id: str | None = None) -> ProviderMessage:
+        if not isinstance(data, dict):
+            raise ProviderError(
+                "OpenRouter returned a non-object response", "MALFORMED_PROVIDER_RESPONSE",
+                retryable=True, metadata={"request_id": request_id},
+            )
         returned = data.get("model")
         if returned and returned != requested_model:
             raise ProviderError(f"OpenRouter returned unexpected model {returned}; requested {requested_model}", "MODEL_SUBSTITUTION", permanent=True)
-        choice, calls = data["choices"][0], []
-        message = choice["message"]
-        for call in message.get("tool_calls", []):
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            error = data.get("error")
+            detail = error.get("message") if isinstance(error, dict) else None
+            raise ProviderError(
+                detail or "OpenRouter returned a response without a valid choices array",
+                "MALFORMED_PROVIDER_RESPONSE", retryable=True,
+                metadata={"request_id": request_id, "response_shape": sorted(data)},
+            )
+        choice, calls = choices[0], []
+        message = choice.get("message")
+        if not isinstance(message, dict):
+            raise ProviderError(
+                "OpenRouter returned a choice without a valid message",
+                "MALFORMED_PROVIDER_RESPONSE", retryable=True,
+                metadata={"request_id": request_id},
+            )
+        raw_calls = message.get("tool_calls") or []
+        if not isinstance(raw_calls, list):
+            raise ProviderError("OpenRouter returned invalid tool_calls", "MALFORMED_PROVIDER_RESPONSE", retryable=True)
+        for call in raw_calls:
             try:
                 arguments = json.loads(call["function"]["arguments"])
-            except (KeyError, json.JSONDecodeError) as exc:
-                raise ProviderError("Malformed OpenRouter tool call", "MALFORMED_TOOL_CALL") from exc
-            calls.append({"id": call["function"]["name"], "call_id": call.get("id"), "arguments": arguments})
+                name = call["function"]["name"]
+            except (KeyError, TypeError, json.JSONDecodeError) as exc:
+                raise ProviderError("Malformed OpenRouter tool call", "MALFORMED_TOOL_CALL", retryable=True) from exc
+            calls.append({"id": name, "call_id": call.get("id"), "provider_item_id": call.get("id"), "arguments": arguments})
         usage = data.get("usage") or {}
+        if not isinstance(usage, dict):
+            usage = {}
+        content = message.get("content")
+        if isinstance(content, list):
+            content = "".join(
+                part.get("text", "") for part in content
+                if isinstance(part, dict) and part.get("type") in {"text", "output_text"}
+            ) or None
+        elif content is not None and not isinstance(content, str):
+            content = str(content)
         return ProviderMessage(
-            final_answer=message.get("content"), tool_calls=calls,
+            final_answer=content, tool_calls=calls,
             usage={"input_tokens": usage.get("prompt_tokens", 0), "output_tokens": usage.get("completion_tokens", 0), "total_tokens": usage.get("total_tokens", 0)},
             provider_metadata={"request_id": request_id, "model_id": returned or requested_model, "upstream_provider": data.get("provider"), "finish_reason": choice.get("finish_reason"), "provider": "openrouter"},
         )
@@ -184,6 +309,17 @@ class MockProvider(ProviderAdapter):
     async def generate(self, *, model_id: str, messages: list[dict[str, Any]], max_tokens: int, temperature: float, seed: int | None, tools: list[dict[str, Any]] | None = None) -> ProviderMessage:
         self.calls += 1
         prompt = str(messages[-1].get("content", ""))
+        if "HARNESSHIFT_CAPABILITY_TOOL" in prompt and tools:
+            return ProviderMessage(
+                tool_calls=[{"id": tools[0]["name"], "call_id": "canary_call", "provider_item_id": "canary_item", "arguments": {"expression": "2+2"}}],
+                usage={"input_tokens": 8, "output_tokens": 4, "total_tokens": 12},
+            )
+        if any(message.get("type") == "function_call_output" for message in messages) and "HARNESSHIFT_CAPABILITY" in str(messages[0].get("content", "")):
+            return ProviderMessage(final_answer="4", usage={"input_tokens": 12, "output_tokens": 1, "total_tokens": 13})
+        if "HARNESSHIFT_CAPABILITY_JSON" in prompt:
+            return ProviderMessage(final_answer='{"ok":true}', usage={"input_tokens": 8, "output_tokens": 4, "total_tokens": 12})
+        if "HARNESSHIFT_CAPABILITY_TEXT" in prompt:
+            return ProviderMessage(final_answer="OK", usage={"input_tokens": 8, "output_tokens": 1, "total_tokens": 9})
         if "needs_external_information" in prompt and "answer_strategy" in prompt:
             value = {"needs_external_information": False, "information_needed": [], "planned_tools": [], "answer_strategy": "answer directly"}
             return ProviderMessage(final_answer=json.dumps(value), operational_plan=value, usage={"input_tokens": 10, "output_tokens": 10, "total_tokens": 20})

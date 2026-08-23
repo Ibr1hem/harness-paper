@@ -82,7 +82,7 @@ class InvalidVerificationProvider(MockProvider):
         return await super().generate(**kwargs)
 
 
-async def test_failed_run_preserves_provider_responses_usage_and_cost(db, manifest):
+async def test_normalized_verification_preserves_provider_responses_usage_and_cost(db, manifest):
     configured = {**manifest, "selected_harnesses": ["H3"]}
     experiment = db.create_experiment(configured)
     db.lock_experiment(experiment["experiment_id"], {
@@ -95,9 +95,14 @@ async def test_failed_run_preserves_provider_responses_usage_and_cost(db, manife
     await engine.tasks[experiment["experiment_id"]]
 
     run = db.list_runs(experiment["experiment_id"])[0]
-    assert run["status"] == "FAILED"
-    assert run["error_code"] == "INVALID_STRUCTURED_OUTPUT"
+    assert run["status"] == "COMPLETED"
+    assert run["error_code"] is None
+    assert run["verification"] == {"valid": True, "issues": [], "needs_correction": False}
     assert len(run["raw_response"]["messages"]) == 2
     assert run["provider_metadata"][1]["stage"] == "verification"
     assert run["total_tokens"] == 20
     assert run["cost_usd"] > 0
+    assert any(
+        event["event_type"] == "verification_normalized"
+        for event in db.fetch_all("SELECT * FROM events WHERE experiment_id=?", (experiment["experiment_id"],))
+    )

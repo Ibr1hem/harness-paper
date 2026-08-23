@@ -22,17 +22,147 @@ from .db import Database, canonical_json, sha256_json, utcnow
 from .domain import ExperimentStatus
 from .engine import ExperimentEngine, task_from_row
 from .exports import ExportService
-from .harnesses import HarnessRuntime
-from .providers import ProviderError, build_providers
+from .harnesses import HarnessRuntime, parse_structured_response
+from .paper import ANALYSIS_VERSION, PaperAnalysis
+from .providers import (
+    ProviderAdapter,
+    ProviderError,
+    build_providers,
+    provider_continuation_messages,
+)
 from .schemas import (
+    BudgetConfig,
     DecisionLogCreate,
     DiagnosticRequest,
     ExperimentCreate,
+    FreezeBenchmarkConfirmation,
     RetryConfirmation,
+    SkipPilot2Confirmation,
     StartConfirmation,
     StopConfirmation,
 )
+from .stages import STAGE_DEFINITIONS, ResearchLifecycle, estimate_cost
 from .tools import ToolRegistry
+
+
+async def model_capability_canary(
+    adapter: ProviderAdapter, model_id: str, calculator_schema: dict[str, Any],
+) -> dict[str, Any]:
+    """Exercise the exact text, JSON, tool-call, and continuation contract before dispatch."""
+    calls = 0
+    recoveries: list[str] = []
+    text_attempts: list[dict[str, Any]] = []
+    structured_attempts: list[dict[str, Any]] = []
+
+    def structured_canary_value(result: Any, max_tokens: int) -> dict[str, Any] | None:
+        answer = (result.final_answer or "").strip()
+        structured_attempts.append({
+            "max_tokens": max_tokens,
+            "visible_answer_chars": len(answer),
+            "output_tokens": result.usage.get("output_tokens", 0),
+            "finish_reason": result.provider_metadata.get("finish_reason"),
+        })
+        try:
+            value = parse_structured_response(answer)
+        except json.JSONDecodeError:
+            return None
+        return value if isinstance(value, dict) and value.get("ok") is True else None
+
+    try:
+        text_result = await adapter.generate(
+            model_id=model_id,
+            messages=[{"role": "user", "content": "HARNESSHIFT_CAPABILITY_TEXT Return only OK."}],
+            max_tokens=1024, temperature=0, seed=9101,
+        )
+        calls += 1
+        text_answer = (text_result.final_answer or "").strip()
+        text_attempts.append({
+            "max_tokens": 1024, "visible_answer_chars": len(text_answer),
+            "output_tokens": text_result.usage.get("output_tokens", 0),
+            "finish_reason": text_result.provider_metadata.get("finish_reason"),
+        })
+        if not text_answer:
+            recoveries.append("plain_text")
+            text_result = await adapter.generate(
+                model_id=model_id,
+                messages=[{
+                    "role": "user",
+                    "content": "HARNESSHIFT_CAPABILITY_TEXT_RECOVERY Output exactly OK and nothing else.",
+                }],
+                max_tokens=2048, temperature=0, seed=9106,
+            )
+            calls += 1
+            text_answer = (text_result.final_answer or "").strip()
+            text_attempts.append({
+                "max_tokens": 2048, "visible_answer_chars": len(text_answer),
+                "output_tokens": text_result.usage.get("output_tokens", 0),
+                "finish_reason": text_result.provider_metadata.get("finish_reason"),
+            })
+        if not text_answer:
+            raise ProviderError(
+                "Plain-text canary remained empty after one bounded recovery",
+                "CANARY_EMPTY_TEXT", metadata={"text_attempts": text_attempts},
+            )
+
+        json_result = await adapter.generate(
+            model_id=model_id,
+            messages=[{"role": "user", "content": 'HARNESSHIFT_CAPABILITY_JSON Return only {"ok":true} as valid JSON.'}],
+            max_tokens=1024, temperature=0, seed=9102,
+        )
+        calls += 1
+        structured = structured_canary_value(json_result, 1024)
+        if structured is None:
+            recoveries.append("structured_json")
+            json_result = await adapter.generate(
+                model_id=model_id,
+                messages=[{
+                    "role": "user",
+                    "content": 'HARNESSHIFT_CAPABILITY_JSON_RECOVERY Output exactly {"ok":true} and nothing else.',
+                }],
+                max_tokens=2048, temperature=0, seed=9105,
+            )
+            calls += 1
+            structured = structured_canary_value(json_result, 2048)
+        if structured is None:
+            raise ProviderError(
+                "Structured-output canary remained invalid after one bounded recovery",
+                "CANARY_INVALID_JSON", metadata={"structured_attempts": structured_attempts},
+            )
+
+        tool_prompt = "HARNESSHIFT_CAPABILITY_TOOL Call the calculator tool exactly once with expression 2+2."
+        tool_result = await adapter.generate(
+            model_id=model_id, messages=[{"role": "user", "content": tool_prompt}],
+            max_tokens=256, temperature=0, seed=9103, tools=[calculator_schema],
+        )
+        calls += 1
+        if len(tool_result.tool_calls) != 1 or tool_result.tool_calls[0].id != "calculator":
+            raise ProviderError("Tool-call canary did not return one calculator call", "CANARY_TOOL_CALL_FAILED")
+        call = tool_result.tool_calls[0]
+        call_id = call.call_id or "canary_call"
+        call.call_id = call_id
+        continuation = await adapter.generate(
+            model_id=model_id,
+            messages=[
+                {"role": "user", "content": tool_prompt},
+                *provider_continuation_messages(tool_result),
+                {"type": "function_call_output", "call_id": call_id, "output": '{"result":4}'},
+            ],
+            max_tokens=256, temperature=0, seed=9104, tools=[calculator_schema],
+        )
+        calls += 1
+        if not (continuation.final_answer or "").strip() or continuation.tool_calls:
+            raise ProviderError("Tool-result continuation did not produce a final answer", "CANARY_CONTINUATION_FAILED")
+        return {
+            "ok": True, "code": "OK", "model_id": model_id, "calls": calls,
+            "recoveries": recoveries,
+        }
+    except (json.JSONDecodeError, ProviderError) as exc:
+        code = exc.code if isinstance(exc, ProviderError) else "CANARY_INVALID_JSON"
+        message = exc.message if isinstance(exc, ProviderError) else "Structured-output canary returned invalid JSON"
+        result = {"ok": False, "code": code, "message": message, "model_id": model_id, "calls": calls}
+        if isinstance(exc, ProviderError) and exc.metadata:
+            result["diagnostics"] = exc.metadata
+        return result
 
 
 class ModelUpdate(BaseModel):
@@ -70,12 +200,21 @@ def _snapshot(db: Database, manifest: dict[str, Any], search_metadata: dict[str,
         tuple(manifest["selected_task_ids"]),
     )
     return {
-        "captured_at": utcnow(), "git_commit_hash": commit, "code_version": "3.0.0",
+        "captured_at": utcnow(), "git_commit_hash": commit, "code_version": "3.2.2",
         "benchmark_name": "HarnessShift Benchmark", "benchmark_version": manifest["benchmark_version"],
         "benchmark_manifest_hash": sha256_json(tasks), "selected_task_ids": manifest["selected_task_ids"],
         "task_versions": {task["task_id"]: task["task_version"] for task in tasks},
         "harness_versions": {item: HarnessRuntime.VERSION for item in manifest["selected_harnesses"]},
-        "prompt_template_versions": {item: "v3.0" for item in manifest["selected_harnesses"]},
+        "prompt_template_versions": {item: "v3.2" for item in manifest["selected_harnesses"]},
+        "provider_contract_version": ProviderAdapter.CONTRACT_VERSION,
+        "tool_versions": {item: ToolRegistry.VERSION for item in sorted({
+            tool_id
+            for task in db.fetch_all(
+                f"SELECT allowed_tools_json FROM tasks WHERE task_id IN ({','.join('?' for _ in manifest['selected_task_ids'])})",
+                tuple(manifest["selected_task_ids"]),
+            )
+            for tool_id in json.loads(task.get("allowed_tools_json") or "[]")
+        })},
         "model_ids": manifest["selected_model_ids"], "provider_ids": sorted({model["provider"] for model in models}),
         "temperature": manifest["temperature"], "seed": manifest["seed"], "limits": manifest["limits"],
         "concurrency_configuration": {"global": manifest["global_concurrency"], "providers": manifest["provider_limits"]},
@@ -89,6 +228,42 @@ def _snapshot(db: Database, manifest: dict[str, Any], search_metadata: dict[str,
         } for model in models},
         "environment_metadata": {"python": platform.python_version(), "platform": platform.platform()},
         "search_environment": search_metadata,
+    }
+
+
+def _runtime_compatibility(manifest: dict[str, Any]) -> dict[str, Any]:
+    frozen = manifest.get("reproducibility", {})
+    harness_versions = frozen.get("harness_versions", {})
+    tool_versions = frozen.get("tool_versions", {})
+    mismatches = [
+        f"{harness}: frozen {version}, current {HarnessRuntime.VERSION}"
+        for harness, version in harness_versions.items()
+        if version != HarnessRuntime.VERSION
+    ]
+    mismatches.extend(
+        f"{tool_id}: frozen {version}, current {ToolRegistry.VERSION}"
+        for tool_id, version in tool_versions.items()
+        if version != ToolRegistry.VERSION
+    )
+    provider_contract = frozen.get("provider_contract_version")
+    if provider_contract and provider_contract != ProviderAdapter.CONTRACT_VERSION:
+        mismatches.append(
+            f"provider contract: frozen {provider_contract}, current {ProviderAdapter.CONTRACT_VERSION}"
+        )
+    elif harness_versions and not provider_contract:
+        mismatches.append("locked manifest predates frozen provider-contract tracking")
+    if harness_versions and not tool_versions and any(
+        harness in {"H1", "H2", "H3"} for harness in manifest.get("selected_harnesses", [])
+    ):
+        mismatches.append("locked manifest predates frozen tool-version tracking")
+    return {
+        "compatible": not mismatches,
+        "mismatches": mismatches,
+        "message": (
+            "Locked runtime versions match the current service."
+            if not mismatches
+            else "Runtime changed after lock; create a fresh versioned experiment instead of retrying."
+        ),
     }
 
 
@@ -139,7 +314,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     }
     engine = ExperimentEngine(db, providers, tools)
     analysis = AnalysisEngine(db)
+    paper = PaperAnalysis(db)
     exports = ExportService(db, analysis, settings.export_root)
+    lifecycle = ResearchLifecycle(db, analysis)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -147,13 +324,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         fixture = Path(__file__).resolve().parents[1] / "benchmark" / "v2_fixture.json"
         if fixture.exists():
             db.import_benchmark(fixture)
+        db.initialize_research_benchmarks(Path(__file__).resolve().parents[1])
         db.recover_interrupted()
         yield
         for task in engine.tasks.values():
             if not task.done():
                 task.cancel()
 
-    app = FastAPI(title="HarnessShift v3", version="3.0.0", lifespan=lifespan)
+    app = FastAPI(title="HarnessShift v3", version="3.2.2", lifespan=lifespan)
     app.state.db, app.state.engine, app.state.settings, app.state.tools = db, engine, settings, tools
     app.add_middleware(
         CORSMiddleware, allow_origins=list(settings.cors_origins), allow_credentials=True,
@@ -163,7 +341,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/health")
     def health() -> dict[str, Any]:
         return {
-            "ok": True, "version": "3.0.0", "database": db.path.exists(),
+            "ok": True, "version": "3.2.2", "database": db.path.exists(),
             "provider_mode": settings.provider_mode, "live_dispatch_enabled": settings.provider_mode == "live",
             "warning": "Mock provider outputs are test-only." if settings.provider_mode == "mock" else None,
         }
@@ -216,22 +394,119 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/presets/pilot-0")
     def pilot_zero() -> dict[str, Any]:
+        return preset_for("pilot-0")
+
+    def preset_for(slug: str) -> dict[str, Any]:
+        definition = next((item for item in STAGE_DEFINITIONS if item["slug"] == slug), None)
+        if not definition:
+            raise HTTPException(404, "Unknown research stage")
         model_ids = [item["model_id"] for item in db.fetch_all("SELECT model_id FROM models WHERE enabled=1 ORDER BY rowid")]
-        task_ids = [item["task_id"] for item in db.fetch_all("SELECT task_id FROM tasks WHERE benchmark_version='v2-fixture-1' ORDER BY task_id LIMIT 5")]
-        return {
-            "name": "Pilot 0 — Engineering Smoke Run", "mode": "engineering_smoke",
-            "benchmark_version": "v2-fixture-1", "selected_model_ids": model_ids,
+        if slug == "pilot-0":
+            task_ids = [item["task_id"] for item in db.fetch_all("SELECT task_id FROM tasks WHERE benchmark_version='v2-fixture-1' ORDER BY task_id LIMIT 5")]
+            mode = "engineering_smoke"
+        elif slug == "pilot-1":
+            task_ids = [item["task_id"] for item in db.fetch_all(
+                "SELECT task_id FROM benchmark_members WHERE benchmark_version='v2-pilot1-2' ORDER BY position"
+            )]
+            mode = "research_pilot"
+        elif slug == "pilot-2":
+            task_ids = [item["task_id"] for item in db.fetch_all("SELECT task_id FROM benchmark_members WHERE benchmark_version='v2-pilot2-2' ORDER BY position")]
+            mode = "stability_pilot"
+        else:
+            task_ids = [item["task_id"] for item in db.fetch_all("SELECT task_id FROM benchmark_members WHERE benchmark_version='v2' ORDER BY position")]
+            mode = "full_experiment"
+        models = db.fetch_all("SELECT * FROM models WHERE enabled=1 ORDER BY rowid")
+        value = {
+            "name": definition["name"], "mode": mode, "stage": definition["id"],
+            "benchmark_version": definition["benchmark"], "selected_model_ids": model_ids,
             "selected_harnesses": ["H0", "H1", "H2", "H3"], "selected_task_ids": task_ids,
-            "repetitions": 1, "temperature": 0, "seed": 42, "randomize_order": True,
-            "limits": {"max_tool_calls": 3, "max_iterations": 4, "max_output_tokens": 2048, "max_total_tokens": 8192, "timeout_seconds": 120, "max_search_results": settings.max_search_results, "max_pages_per_run": settings.max_pages_per_run, "max_chars_per_page": settings.max_chars_per_page},
+            "repetitions": definition["repetitions"], "temperature": 0,
+            "seed": {"PILOT_0": 42, "PILOT_1": 1101, "PILOT_2": 2203, "FULL_EXPERIMENT": 8640}[definition["id"]],
+            "randomize_order": True,
+            "limits": {"max_tool_calls": 3, "max_iterations": 4, "max_output_tokens": 1024, "max_total_tokens": 8192, "timeout_seconds": 120, "max_search_results": settings.max_search_results, "max_pages_per_run": settings.max_pages_per_run, "max_chars_per_page": settings.max_chars_per_page},
             "global_concurrency": int(os.getenv("DEFAULT_GLOBAL_CONCURRENCY", "3")),
             "provider_limits": {
                 "openai": {"max_concurrency": int(os.getenv("DEFAULT_OPENAI_CONCURRENCY", "1")), "requests_per_minute": 30, "cooldown_seconds": 2, "max_retries": 3},
                 "openrouter": {"max_concurrency": int(os.getenv("DEFAULT_OPENROUTER_CONCURRENCY", "2")), "requests_per_minute": 30, "cooldown_seconds": 2, "max_retries": 3},
             },
             "budget": {"global_cap_usd": float(os.getenv("GLOBAL_BUDGET_CAP", "10")), "provider_caps_usd": {"openai": float(os.getenv("OPENAI_BUDGET_CAP", "5")), "openrouter": float(os.getenv("OPENROUTER_BUDGET_CAP", "5"))}},
-            "pricing_acknowledged": False, "planned_runs": len(model_ids) * 4 * len(task_ids),
+            "pricing_acknowledged": False,
+            "planned_runs": definition["planned_run_count"],
+            "target_planned_runs": definition["planned_run_count"],
+            "cost_plan": estimate_cost(models, definition),
+            "evidence_label": definition["evidence_label"],
         }
+        return value
+
+    @app.get("/api/presets/{slug}")
+    def stage_preset(slug: str) -> dict[str, Any]:
+        stage = next((item for item in lifecycle.stages()["stages"] if item["slug"] == slug), None)
+        if not stage:
+            raise HTTPException(404, "Unknown research stage")
+        return {**preset_for(slug), "stage_status": stage["status"], "requirements": stage["requirements"], "can_load": stage["can_load"]}
+
+    @app.get("/api/research/stages")
+    def research_stages() -> dict[str, Any]:
+        value = lifecycle.stages()
+        models = db.fetch_all("SELECT * FROM models WHERE enabled=1 ORDER BY rowid")
+        value["stages"] = [
+            {**stage, "cost_plan": estimate_cost(models, stage)} for stage in value["stages"]
+        ]
+        return value
+
+    @app.get("/api/research/pilot-1/review")
+    def pilot1_review() -> dict[str, Any]:
+        stage = next(item for item in lifecycle.stages()["stages"] if item["id"] == "PILOT_1")
+        if not stage["experiment_id"]:
+            raise HTTPException(409, "Pilot 1 has not been created")
+        return lifecycle.pilot1_review(stage["experiment_id"])
+
+    @app.post("/api/research/pilot-2/skip", status_code=201)
+    def skip_pilot2(payload: SkipPilot2Confirmation) -> dict[str, Any]:
+        stages = lifecycle.stages()["stages"]
+        pilot1 = next(item for item in stages if item["id"] == "PILOT_1")
+        pilot2 = next(item for item in stages if item["id"] == "PILOT_2")
+        if pilot2["status"] in {"RUNNING", "COMPLETED"}:
+            raise HTTPException(409, "Pilot 2 cannot be skipped after execution has started")
+        if pilot1["status"] != "COMPLETED":
+            raise HTTPException(409, "Pilot 1 must be completed before Pilot 2 can be skipped")
+        if db.fetch_one("SELECT 1 AS yes FROM stage_actions WHERE stage_id='PILOT_2' AND action='SKIPPED'"):
+            raise HTTPException(409, "Pilot 2 has already been explicitly skipped")
+        action_id = f"ACTION-{uuid.uuid4().hex}"
+        text = f"Pilot 2 skipped by researcher. Replication will instead be incorporated into the Full Experiment. Reason: {payload.reason}"
+        with db.transaction() as connection:
+            connection.execute(
+                "INSERT INTO stage_actions(action_id,stage_id,action,metadata_json,created_at) VALUES (?,?,?,?,?)",
+                (action_id, "PILOT_2", "SKIPPED", canonical_json({"reason": payload.reason}), utcnow()),
+            )
+            connection.execute(
+                "INSERT INTO decision_log(entry_id,experiment_id,author,category,text,created_at) VALUES (?,?,?,?,?,?)",
+                (f"NOTE-{uuid.uuid4().hex}", None, "researcher", "methodology", text, utcnow()),
+            )
+        return {"action_id": action_id, "status": "SKIPPED", "decision": text}
+
+    @app.post("/api/benchmarks/v2/freeze")
+    def freeze_benchmark(_: FreezeBenchmarkConfirmation) -> dict[str, Any]:
+        summary = lifecycle.benchmark_summary()
+        if summary["status"] == "FROZEN":
+            raise HTTPException(409, "Benchmark v2 is already frozen; changes require a new version")
+        if summary["ready_task_count"] != 72:
+            raise HTTPException(409, f"Benchmark v2 has {summary['ready_task_count']} / 72 valid tasks")
+        tasks = db.fetch_all(
+            """SELECT t.* FROM benchmark_members bm JOIN tasks t ON t.task_id=bm.task_id
+            WHERE bm.benchmark_version='v2' ORDER BY bm.position"""
+        )
+        digest = sha256_json(tasks)
+        with db.transaction() as connection:
+            connection.execute(
+                "UPDATE benchmark_versions SET status='FROZEN',manifest_hash=?,frozen_at=? WHERE benchmark_version='v2'",
+                (digest, utcnow()),
+            )
+            connection.execute(
+                "INSERT INTO decision_log(entry_id,experiment_id,author,category,text,created_at) VALUES (?,?,?,?,?,?)",
+                (f"NOTE-{uuid.uuid4().hex}", None, "researcher", "methodology", "Benchmark v2 frozen.", utcnow()),
+            )
+        return lifecycle.benchmark_summary()
 
     @app.patch("/api/models/{model_id:path}")
     def update_model(model_id: str, payload: ModelUpdate) -> dict[str, Any]:
@@ -262,7 +537,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             result = await providers[model["provider"]].generate(model_id=payload.model_id, messages=[{"role": "user", "content": prompt}], max_tokens=32, temperature=0, seed=1, tools=tool_schema)
             if result.tool_calls and payload.diagnostic_type == "calculator":
                 call = result.tool_calls[0]; output, _ = tools.execute(call.id, call.arguments); call_id = call.call_id or "diagnostic_call"
-                result = await providers[model["provider"]].generate(model_id=payload.model_id, messages=[{"role": "user", "content": prompt}, {"type": "function_call", "call_id": call_id, "name": call.id, "arguments": json.dumps(call.arguments)}, {"type": "function_call_output", "call_id": call_id, "output": json.dumps(output)}], max_tokens=32, temperature=0, seed=1, tools=tool_schema)
+                call.call_id = call_id
+                result = await providers[model["provider"]].generate(model_id=payload.model_id, messages=[{"role": "user", "content": prompt}, *provider_continuation_messages(result), {"type": "function_call_output", "call_id": call_id, "output": json.dumps(output)}], max_tokens=32, temperature=0, seed=1, tools=tool_schema)
             with db.transaction() as connection:
                 connection.execute("UPDATE diagnostics SET status='COMPLETED',response_text=?,usage_json=?,provider_metadata_json=?,completed_at=? WHERE diagnostic_id=?", (result.final_answer, canonical_json(result.usage), canonical_json(result.provider_metadata), utcnow(), diagnostic_id))
         except ProviderError as exc:
@@ -281,22 +557,98 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             f"SELECT COUNT(*) AS count FROM models WHERE enabled=1 AND model_id IN ({','.join('?' for _ in payload.selected_model_ids)})",
             tuple(payload.selected_model_ids),
         )["count"]  # type: ignore[index]
-        task_count = db.fetch_one(
-            f"SELECT COUNT(*) AS count FROM tasks WHERE benchmark_version=? AND task_id IN ({','.join('?' for _ in payload.selected_task_ids)})",
-            (payload.benchmark_version, *payload.selected_task_ids),
-        )["count"]  # type: ignore[index]
+        if payload.stage:
+            task_count = db.fetch_one(
+                f"""SELECT COUNT(*) AS count FROM benchmark_members WHERE benchmark_version=?
+                AND task_id IN ({','.join('?' for _ in payload.selected_task_ids)})""",
+                (payload.benchmark_version, *payload.selected_task_ids),
+            )["count"]  # type: ignore[index]
+        else:
+            task_count = db.fetch_one(
+                f"SELECT COUNT(*) AS count FROM tasks WHERE benchmark_version=? AND task_id IN ({','.join('?' for _ in payload.selected_task_ids)})",
+                (payload.benchmark_version, *payload.selected_task_ids),
+            )["count"]  # type: ignore[index]
         if model_count != len(payload.selected_model_ids):
             raise HTTPException(422, "One or more selected models are missing or disabled")
         if task_count != len(payload.selected_task_ids):
             raise HTTPException(422, "One or more selected tasks do not match the benchmark version")
+        if payload.stage:
+            stage = next(item for item in lifecycle.stages()["stages"] if item["id"] == payload.stage)
+            expected = (stage["model_count"], stage["harness_count"], stage["task_count"], stage["repetitions"])
+            actual = (
+                len(payload.selected_model_ids), len(payload.selected_harnesses),
+                len(payload.selected_task_ids), payload.repetitions,
+            )
+            if actual != expected:
+                raise HTTPException(422, f"{payload.stage} requires matrix {expected}; received {actual}")
+            superseded = db.get_experiment(payload.supersedes_experiment_id) if payload.supersedes_experiment_id else None
+            valid_repair_supersession = bool(
+                payload.stage == "PILOT_1"
+                and superseded
+                and superseded["status"] in {
+                    ExperimentStatus.COMPLETED, ExperimentStatus.PAUSED, ExperimentStatus.STOPPED,
+                }
+                and superseded["manifest"].get("stage") == "PILOT_1"
+                and not _runtime_compatibility(superseded["manifest"])["compatible"]
+            )
+            if payload.supersedes_experiment_id and not valid_repair_supersession:
+                raise HTTPException(409, "Fresh Pilot 1 supersession requires an incompatible terminal or paused Pilot 1 source")
+            if not stage["can_load"] and payload.stage != "PILOT_0" and not valid_repair_supersession:
+                missing = [requirement["label"] for requirement in stage["requirements"] if not requirement["met"]]
+                detail = "; ".join(missing) or "the stage already has a completed experiment"
+                raise HTTPException(409, "Stage is blocked: " + detail)
         providers_needed = {model["provider"] for model in db.fetch_all(f"SELECT provider FROM models WHERE model_id IN ({','.join('?' for _ in payload.selected_model_ids)})", tuple(payload.selected_model_ids))}
         if not providers_needed.issubset(payload.provider_limits):
             raise HTTPException(422, "Rate limits must be configured for every selected provider")
-        return db.create_experiment(payload.model_dump(mode="json"))
+        if payload.supersedes_experiment_id:
+            existing = db.fetch_one(
+                """SELECT experiment_id FROM experiments
+                WHERE json_extract(manifest_json,'$.supersedes_experiment_id')=?
+                AND status IN ('DRAFT','LOCKED','RUNNING','PAUSED') ORDER BY created_at DESC LIMIT 1""",
+                (payload.supersedes_experiment_id,),
+            )
+            if existing:
+                existing_item = db.get_experiment(existing["experiment_id"])
+                if existing_item and existing_item["status"] == ExperimentStatus.DRAFT and payload.cost_plan:
+                    updated_manifest = {**existing_item["manifest"], "cost_plan": payload.cost_plan}
+                    with db.transaction() as connection:
+                        connection.execute(
+                            "UPDATE experiments SET manifest_json=? WHERE experiment_id=? AND status='DRAFT'",
+                            (canonical_json(updated_manifest), existing["experiment_id"]),
+                        )
+                    existing_item = db.get_experiment(existing["experiment_id"])
+                return existing_item  # type: ignore[return-value]
+        created = db.create_experiment(payload.model_dump(mode="json"))
+        if payload.supersedes_experiment_id:
+            text = (
+                f"{created['experiment_id']} created as a fresh versioned Pilot 1 replacement for "
+                f"{payload.supersedes_experiment_id}. Historical evidence remains immutable and is not retried."
+            )
+            with db.transaction() as connection:
+                connection.execute(
+                    "INSERT INTO decision_log(entry_id,experiment_id,author,category,text,created_at) VALUES (?,?,?,?,?,?)",
+                    (f"NOTE-{uuid.uuid4().hex}", created["experiment_id"], "system", "methodology", text, utcnow()),
+                )
+        return created
 
     @app.get("/api/experiments")
     def experiments() -> list[dict[str, Any]]:
         return db.list_experiments()
+
+    @app.patch("/api/experiments/{experiment_id}/budget")
+    def update_budget(experiment_id: str, payload: BudgetConfig) -> dict[str, Any]:
+        item = db.get_experiment(experiment_id)
+        if not item:
+            raise HTTPException(404, "Experiment not found")
+        if item["status"] != "DRAFT":
+            raise HTTPException(409, "Budget caps can only be changed before experiment lock")
+        manifest = {**item["manifest"], "budget": payload.model_dump(), "budget_caps_confirmed": True}
+        with db.transaction() as connection:
+            connection.execute(
+                "UPDATE experiments SET manifest_json=? WHERE experiment_id=?",
+                (canonical_json(manifest), experiment_id),
+            )
+        return db.get_experiment(experiment_id)  # type: ignore[return-value]
 
     @app.get("/api/experiments/{experiment_id}")
     def experiment(experiment_id: str) -> dict[str, Any]:
@@ -310,6 +662,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         result["run_counts"] = counts
         result["planned_runs"] = len(result["manifest"]["selected_model_ids"]) * len(result["manifest"]["selected_harnesses"]) * len(result["manifest"]["selected_task_ids"]) * result["manifest"]["repetitions"]
         result["retry_summary"] = db.retry_summary(experiment_id)
+        result["runtime_compatibility"] = _runtime_compatibility(result["manifest"])
         result["cost_tracking"] = _cost_tracking(result["manifest"])
         return result
 
@@ -318,8 +671,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         item = db.get_experiment(experiment_id)
         if not item:
             raise HTTPException(404, "Experiment not found")
+        stage_id = item["manifest"].get("stage")
+        if stage_id == "FULL_EXPERIMENT":
+            stage = next(value for value in lifecycle.stages()["stages"] if value["id"] == stage_id)
+            missing = [requirement["label"] for requirement in stage["requirements"] if not requirement["met"]]
+            caps = item["manifest"].get("budget", {})
+            if not item["manifest"].get("budget_caps_confirmed"):
+                missing.append("Researcher-confirmed hard caps")
+            if not caps.get("global_cap_usd") or not all(
+                caps.get("provider_caps_usd", {}).get(provider) for provider in ("openai", "openrouter")
+            ):
+                missing.append("Explicit OpenAI, OpenRouter, and global hard caps")
+            if missing:
+                raise HTTPException(409, "Full Experiment cannot be locked: " + "; ".join(missing))
         try:
-            return db.lock_experiment(experiment_id, _snapshot(db, item["manifest"], tools.search_metadata()))
+            locked = db.lock_experiment(experiment_id, _snapshot(db, item["manifest"], tools.search_metadata()))
+            if stage_id:
+                text = "Full Experiment locked." if stage_id == "FULL_EXPERIMENT" else f"{stage_id.replace('_', ' ').title()} experiment locked."
+                with db.transaction() as connection:
+                    connection.execute(
+                        "INSERT INTO decision_log(entry_id,experiment_id,author,category,text,created_at) VALUES (?,?,?,?,?,?)",
+                        (f"NOTE-{uuid.uuid4().hex}", experiment_id, "system", "methodology", text, utcnow()),
+                    )
+            return locked
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
 
@@ -375,9 +749,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             checks.append({"section": "Providers", "id": "providers", "ok": False, "message": "Provider dispatch is disabled. Set HARNESSHIFT_PROVIDER_MODE=live and restart."})
         else:
             results = await asyncio.gather(*(providers[provider].health(model_ids) for provider, model_ids in by_provider.items()))
+            healthy_models: set[str] = set()
             for provider, result in zip(by_provider, results, strict=True):
                 checks.append({"section": "Providers / Models", "id": f"provider:{provider}", "ok": result["ok"], "message": result.get("message") or (f"{sum(result.get('models', {}).values())}/{len(by_provider[provider])} exact models available"), "details": result})
                 provider_status[provider] = {"configured": result.get("code") != "API_KEY_MISSING", "reachable": result.get("code") in {"OK", "MODEL_UNAVAILABLE", "MOCK_ONLY"}, "last_checked_at": utcnow(), "status": result.get("code"), "detail": result.get("message")}
+                healthy_models.update(model_id for model_id, ok in result.get("models", {}).items() if ok)
+            calculator_schemas = tools.schemas(["calculator"])
+            if calculator_schemas:
+                semaphores = {
+                    provider: asyncio.Semaphore(max(1, int(manifest["provider_limits"][provider]["max_concurrency"])))
+                    for provider in by_provider
+                }
+
+                async def canary(model: dict[str, Any]) -> dict[str, Any]:
+                    if model["model_id"] not in healthy_models:
+                        return {"ok": False, "code": "MODEL_UNAVAILABLE", "message": "Model health check failed", "model_id": model["model_id"], "calls": 0}
+                    async with semaphores[model["provider"]]:
+                        return await model_capability_canary(
+                            providers[model["provider"]], model["model_id"], calculator_schemas[0],
+                        )
+
+                canary_results = await asyncio.gather(*(canary(model) for model in selected))
+                for result in canary_results:
+                    checks.append({
+                        "section": "Model call contract", "id": f"canary:{result['model_id']}",
+                        "ok": result["ok"], "message": "Text, JSON, tool call, and continuation passed" if result["ok"] else result.get("message", result["code"]),
+                        "details": result,
+                    })
+            else:
+                checks.append({"section": "Model call contract", "id": "canary:calculator", "ok": False, "message": "Calculator schema unavailable for capability canaries"})
         ready = all(check["ok"] for check in checks if check.get("required", True))
         preflight_id = f"PF-{uuid.uuid4().hex}"
         expires_at = datetime.now(UTC) + timedelta(minutes=15)
@@ -391,6 +791,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         preflight = db.fetch_one("SELECT * FROM preflights WHERE preflight_id=? AND experiment_id=?", (payload.preflight_id, experiment_id))
         if not item or item["status"] not in {ExperimentStatus.LOCKED, ExperimentStatus.PAUSED}:
             raise HTTPException(409, "Experiment must be locked or paused")
+        compatibility = _runtime_compatibility(item["manifest"])
+        if not compatibility["compatible"]:
+            raise HTTPException(409, compatibility["message"] + " " + "; ".join(compatibility["mismatches"]))
+        if item["manifest"].get("stage") == "FULL_EXPERIMENT" and payload.confirmation != "START FULL PAPER EXPERIMENT":
+            raise HTTPException(409, "Full Experiment requires the deliberate paper-experiment confirmation")
         if not preflight or not preflight["ready"] or preflight["manifest_hash"] != item["manifest_hash"] or datetime.fromisoformat(preflight["expires_at"]) < datetime.now(UTC):
             raise HTTPException(409, "A current successful preflight is required")
         engine.start(experiment_id)
@@ -403,8 +808,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/experiments/{experiment_id}/resume", status_code=202)
     async def resume(experiment_id: str) -> dict[str, str]:
-        if db.get_experiment(experiment_id)["status"] != ExperimentStatus.PAUSED:  # type: ignore[index]
+        item = db.get_experiment(experiment_id)
+        if not item or item["status"] != ExperimentStatus.PAUSED:
             raise HTTPException(409, "Experiment is not paused")
+        compatibility = _runtime_compatibility(item["manifest"])
+        if not compatibility["compatible"]:
+            raise HTTPException(409, compatibility["message"] + " " + "; ".join(compatibility["mismatches"]))
         engine.resume(experiment_id)
         return {"status": "RUNNING"}
 
@@ -415,6 +824,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/experiments/{experiment_id}/retry-failed", status_code=202)
     async def retry_failed(experiment_id: str, _: RetryConfirmation) -> dict[str, Any]:
+        item = db.get_experiment(experiment_id)
+        if not item:
+            raise HTTPException(404, "Experiment not found")
+        compatibility = _runtime_compatibility(item["manifest"])
+        if not compatibility["compatible"]:
+            raise HTTPException(409, compatibility["message"] + " " + "; ".join(compatibility["mismatches"]))
         if settings.provider_mode == "disabled":
             raise HTTPException(
                 409,
@@ -461,8 +876,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {**prepared, "status": "RUNNING"}
 
     @app.get("/api/experiments/{experiment_id}/runs")
-    def runs(experiment_id: str, status: str | None = None) -> list[dict[str, Any]]:
-        return db.list_runs(experiment_id, status)
+    def runs(
+        experiment_id: str,
+        status: str | None = None,
+        compact: bool = Query(False),
+    ) -> list[dict[str, Any]]:
+        return db.list_runs(experiment_id, status, compact)
 
     @app.get("/api/runs/{run_id}")
     def run(run_id: str) -> dict[str, Any]:
@@ -474,9 +893,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return item
 
     @app.get("/api/experiments/{experiment_id}/events")
-    async def events(experiment_id: str, request: Request, after: int = Query(0, ge=0)) -> StreamingResponse:
+    async def events(
+        experiment_id: str,
+        request: Request,
+        after: int = Query(0, ge=0),
+        tail: bool = Query(False),
+    ) -> StreamingResponse:
         async def stream():
-            cursor = after
+            cursor = db.latest_event_id(experiment_id) if tail else after
             while not await request.is_disconnected():
                 items = db.events(experiment_id, cursor)
                 for item in items:
@@ -489,7 +913,65 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/experiments/{experiment_id}/analysis")
     def experiment_analysis(experiment_id: str) -> dict[str, Any]:
-        return analysis.overview(experiment_id)
+        item = db.get_experiment(experiment_id)
+        if item and item["manifest"].get("stage") == "FULL_EXPERIMENT" and item["status"] == "COMPLETED":
+            paper_result = paper.report(experiment_id)
+            result = {
+                "empty": False,
+                "matrix": paper_result["matrix"], "rankings": paper_result["rankings"],
+                "reversals": paper_result["reversals"], "stability": paper_result["rank_stability"],
+                "delta_over_h0": paper_result["delta_over_h0"],
+                "ranking_integrity": paper_result["ranking_integrity"],
+                "ranking_status": paper_result["ranking_status"],
+                "qc": paper_result["qc"]["findings"], "qc_summary": paper_result["qc"],
+                "paper_analysis": {key: value for key, value in paper_result.items() if key != "final_outcomes"},
+                "analysis_version": paper_result["analysis_version"],
+                "research_signal": {
+                    "label": paper_result["paper_readiness"], "available": True,
+                    "delta_over_h0": paper_result["delta_over_h0"],
+                    "ranking_reversal_count": len(paper_result["reversals"]),
+                    "statistical_note": paper_result["sensitivity"]["conclusion"],
+                },
+                "totals": {
+                    "cost_usd": sum(row["cost_usd"] for row in paper_result["final_outcomes"]),
+                    "tokens": sum(row["total_tokens"] for row in paper_result["final_outcomes"]),
+                    "tool_calls": sum(row["tool_calls"] for row in paper_result["final_outcomes"]),
+                    "execution_latency_ms": sum(row["execution_latency_ms"] for row in paper_result["final_outcomes"]),
+                },
+            }
+        else:
+            result = analysis.overview(experiment_id)
+        if item and item["manifest"].get("stage") == "PILOT_2":
+            pilot1 = next(
+                (candidate for candidate in db.list_experiments() if candidate.get("stage") == "PILOT_1" and candidate["status"] == "COMPLETED"),
+                None,
+            )
+            if pilot1:
+                result["pilot1_vs_pilot2"] = analysis.compare_rankings(
+                    pilot1["experiment_id"], experiment_id, set(item["manifest"]["selected_task_ids"])
+                )
+        return result
+
+    @app.get("/api/experiments/{experiment_id}/paper-analysis")
+    def paper_analysis(experiment_id: str) -> dict[str, Any]:
+        result = paper.report(experiment_id)
+        return {key: value for key, value in result.items() if key != "final_outcomes"}
+
+    @app.get("/api/experiments/{experiment_id}/final-outcomes")
+    def final_outcomes(experiment_id: str) -> list[dict[str, Any]]:
+        return paper.final_outcomes(experiment_id)
+
+    @app.post("/api/experiments/{experiment_id}/paper-analysis/finalize")
+    def finalize_paper_analysis(experiment_id: str) -> dict[str, Any]:
+        return paper.freeze_amendment(experiment_id)
+
+    @app.get("/api/experiments/{experiment_id}/analysis-amendment")
+    def analysis_amendment(experiment_id: str) -> dict[str, Any]:
+        row = db.fetch_one(
+            "SELECT amendment_json FROM analysis_amendments WHERE experiment_id=? AND analysis_version=?",
+            (experiment_id, ANALYSIS_VERSION),
+        )
+        return json.loads(row["amendment_json"]) if row else paper.amendment(experiment_id)
 
     @app.get("/api/system/health")
     def system_health() -> dict[str, Any]:
@@ -526,6 +1008,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         extension = {"latex": "tex", "markdown": "md"}.get(format_name, format_name)
         return Response(content, media_type=media, headers={"Content-Disposition": f'attachment; filename="{experiment_id}-model-harness.{extension}"'})
 
+    @app.get("/api/experiments/{experiment_id}/export/tables/{table_name}.{format_name}")
+    def export_named_table(experiment_id: str, table_name: str, format_name: str) -> Response:
+        if format_name not in {"csv", "json", "latex", "markdown"}:
+            raise HTTPException(404, "Unsupported table format")
+        try:
+            content, media = exports.table(experiment_id, format_name, table_name)
+        except KeyError as exc:
+            raise HTTPException(404, "Unknown paper table") from exc
+        extension = {"latex": "tex", "markdown": "md"}.get(format_name, format_name)
+        return Response(content, media_type=media, headers={"Content-Disposition": f'attachment; filename="{experiment_id}-{table_name}.{extension}"'})
+
     @app.get("/api/experiments/{experiment_id}/export/figure.{format_name}")
     def export_figure(experiment_id: str, format_name: str, dpi: int = Query(150, ge=72, le=600)) -> Response:
         if format_name not in {"svg", "png", "pdf"}:
@@ -535,6 +1028,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except (ValueError, RuntimeError) as exc:
             raise HTTPException(409, str(exc)) from exc
         return Response(content, media_type=media, headers={"Content-Disposition": f'attachment; filename="{experiment_id}-heatmap.{format_name}"'})
+
+    @app.get("/api/experiments/{experiment_id}/export/figures/{figure_name}.{format_name}")
+    def export_named_figure(
+        experiment_id: str, figure_name: str, format_name: str,
+        dpi: int = Query(150, ge=72, le=600),
+    ) -> Response:
+        if format_name in {"csv", "json"}:
+            try:
+                rows = exports.figure_data(experiment_id, figure_name)
+            except KeyError as exc:
+                raise HTTPException(404, "Unknown paper figure") from exc
+            content = exports._csv(rows).encode() if format_name == "csv" else json.dumps(rows, indent=2).encode()
+            return Response(content, media_type="text/csv" if format_name == "csv" else "application/json")
+        if format_name not in {"svg", "png", "pdf"}:
+            raise HTTPException(404, "Unsupported figure format")
+        try:
+            content, media = exports.figure(experiment_id, format_name, dpi, figure_name)
+        except (KeyError, ValueError, RuntimeError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return Response(content, media_type=media)
+
+    @app.get("/api/experiments/{experiment_id}/export/figures/{figure_name}/metadata.json")
+    def export_figure_metadata(experiment_id: str, figure_name: str) -> dict[str, Any]:
+        return exports.figure_metadata(experiment_id, figure_name)
 
     @app.post("/api/experiments/{experiment_id}/export/package")
     def export_package(experiment_id: str) -> FileResponse:

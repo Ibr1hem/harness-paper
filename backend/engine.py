@@ -28,6 +28,8 @@ def task_from_row(row: dict[str, Any]) -> dict[str, Any]:
 
 
 class ExperimentEngine:
+    CIRCUIT_FAILURE_THRESHOLD = 3
+
     def __init__(self, db: Database, providers: dict[str, ProviderAdapter], tools: ToolRegistry):
         self.db = db
         self.providers = providers
@@ -35,6 +37,31 @@ class ExperimentEngine:
         self.runtime = HarnessRuntime(tools)
         self.tasks: dict[str, asyncio.Task[None]] = {}
         self.stop_flags: set[str] = set()
+        self.failure_streaks: dict[tuple[str, str, str, str], int] = {}
+
+    def _reset_model_failures(self, experiment_id: str, provider: str, model_id: str) -> None:
+        for key in list(self.failure_streaks):
+            if key[:3] == (experiment_id, provider, model_id):
+                self.failure_streaks.pop(key, None)
+
+    def _record_provider_failure(self, run: dict[str, Any], exc: ProviderError) -> bool:
+        if not (exc.permanent or exc.retryable):
+            return False
+        key = (run["experiment_id"], run["provider"], run["model_id"], exc.code)
+        self.failure_streaks[key] = self.failure_streaks.get(key, 0) + 1
+        threshold = 1 if exc.permanent else self.CIRCUIT_FAILURE_THRESHOLD
+        if self.failure_streaks[key] < threshold:
+            return False
+        experiment_id = run["experiment_id"]
+        current = self.db.get_experiment(experiment_id)
+        if current and current["status"] == ExperimentStatus.RUNNING:
+            self.db.set_experiment_status(experiment_id, ExperimentStatus.PAUSED)
+            self.db.add_event(experiment_id, run["run_id"], "model_circuit_open", "PAUSED", {
+                "provider": run["provider"], "model_id": run["model_id"], "error_code": exc.code,
+                "consecutive_failures": self.failure_streaks[key], "threshold": threshold,
+                "message": "Dispatch paused to prevent systematic provider/model failures.",
+            })
+        return True
 
     def start(self, experiment_id: str) -> None:
         active = self.tasks.get(experiment_id)
@@ -100,7 +127,7 @@ class ExperimentEngine:
         execution_started: float | None = None
         observed_responses: list[dict[str, Any]] = []
         observed_tool_failures = 0
-        observed_control: dict[str, Any] = {"operational_plan": None, "verification": None}
+        observed_control: dict[str, Any] = {"operational_plan": None, "draft": None, "verification": None}
 
         def partial_evidence() -> tuple[float, dict[str, Any]]:
             usage = {
@@ -112,6 +139,7 @@ class ExperimentEngine:
             return cost, {
                 "raw_response_json": {"messages": observed_responses},
                 "operational_plan_json": observed_control["operational_plan"],
+                "draft": observed_control["draft"],
                 "verification_json": observed_control["verification"],
                 "provider_metadata_json": [item.get("provider_metadata", {}) for item in observed_responses],
                 "input_tokens": usage["input_tokens"], "output_tokens": usage["output_tokens"],
@@ -129,7 +157,8 @@ class ExperimentEngine:
                 run_id, RunStatus.RUNNING, started_at=utcnow(), queue_wait_ms=queue_wait_ms,
                 raw_request_json={
                     "task": run["normalized_input"], "harness_id": run["harness_id"],
-                    "harness_version": HarnessRuntime.VERSION, "limits": manifest["limits"],
+                    "harness_version": HarnessRuntime.VERSION, "tool_version": ToolRegistry.VERSION,
+                    "limits": manifest["limits"],
                     "temperature": manifest["temperature"], "seed": manifest["seed"] + run["execution_order"],
                 },
             )
@@ -139,6 +168,8 @@ class ExperimentEngine:
                     observed_responses.append(metadata)
                 elif kind == "plan_result":
                     observed_control["operational_plan"] = metadata.get("plan")
+                elif kind == "draft":
+                    observed_control["draft"] = metadata.get("draft")
                 elif kind == "verification_result":
                     observed_control["verification"] = metadata.get("verification")
                 self.db.add_event(experiment_id, run_id, kind, status, metadata, status)
@@ -178,6 +209,7 @@ class ExperimentEngine:
             )
             self.db.add_event(experiment_id, run_id, "grader_result", RunStatus.COMPLETED, grader_output, "GRADING")
             self.db.add_event(experiment_id, run_id, "run_complete", RunStatus.COMPLETED, {"cost_usd": actual_cost, "score": grader_output["score"]})
+            self._reset_model_failures(experiment_id, run["provider"], run["model_id"])
         except TimeoutError:
             actual_cost, evidence_fields = partial_evidence()
             self.db.update_run(run_id, RunStatus.TIMEOUT, failure_type=FailureType.EXPERIMENTAL, error_code="TIMEOUT", error_message="Harness timeout reached", completed_at=utcnow(), **evidence_fields)
@@ -186,6 +218,7 @@ class ExperimentEngine:
             status = RunStatus.MODEL_UNAVAILABLE if exc.code in {"HTTP_404", "MODEL_UNAVAILABLE"} else RunStatus.FAILED
             actual_cost, evidence_fields = partial_evidence()
             self.db.update_run(run_id, status, failure_type=failure, error_code=exc.code, error_message=exc.message, completed_at=utcnow(), **evidence_fields)
+            self._record_provider_failure(run, exc)
         except Exception as exc:  # preserve unexpected failures as inspectable infrastructure observations
             actual_cost, evidence_fields = partial_evidence()
             self.db.update_run(run_id, RunStatus.FAILED, failure_type=FailureType.INFRASTRUCTURE, error_code="ENGINE_ERROR", error_message=str(exc), completed_at=utcnow(), **evidence_fields)

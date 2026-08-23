@@ -6,16 +6,23 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from backend.app import create_app, git_commit
+from backend.app import create_app, git_commit, model_capability_canary
 from backend.config import Settings
 from backend.db import canonical_json
 from backend.providers import (
+    MockProvider,
     OpenAIProviderAdapter,
     OpenRouterProviderAdapter,
     ProviderError,
     provider_error,
 )
-from backend.tools import SearXNGSearchProvider, ToolError, WebRetriever, validate_public_url
+from backend.tools import (
+    SearXNGSearchProvider,
+    ToolError,
+    ToolRegistry,
+    WebRetriever,
+    validate_public_url,
+)
 
 
 def test_openai_responses_text_tool_usage_normalization():
@@ -23,13 +30,17 @@ def test_openai_responses_text_tool_usage_normalization():
         "id": "resp_1", "model": "exact", "status": "completed",
         "output": [
             {"type": "message", "content": [{"type": "output_text", "text": "OK"}]},
+            {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "opaque"},
             {"type": "function_call", "call_id": "call_1", "name": "calculator", "arguments": '{"expression":"7*8"}'},
         ],
         "usage": {"input_tokens": 5, "output_tokens": 2, "total_tokens": 7},
     }, "request_1")
     assert message.final_answer == "OK"
     assert message.tool_calls[0].call_id == "call_1"
+    assert message.tool_calls[0].provider_item_id is None
     assert message.tool_calls[0].arguments == {"expression": "7*8"}
+    assert [entry["item"]["type"] for entry in message.continuation_items] == ["reasoning", "function_call"]
+    assert message.continuation_items[0]["item"]["encrypted_content"] == "opaque"
     assert message.usage["total_tokens"] == 7
     assert message.provider_metadata["request_id"] == "request_1"
 
@@ -41,6 +52,111 @@ def test_openrouter_exact_model_usage_and_no_substitution():
     assert message.provider_metadata["upstream_provider"] == "upstream"
     with pytest.raises(ProviderError, match="unexpected model"):
         OpenRouterProviderAdapter.normalize({**data, "model": "other/model"}, "requested/model")
+
+
+def test_openrouter_error_shaped_success_response_is_inspectable_provider_error():
+    with pytest.raises(ProviderError) as captured:
+        OpenRouterProviderAdapter.normalize(
+            {"error": {"message": "upstream tool transcript rejected"}}, "requested/model", "request_1",
+        )
+    assert captured.value.code == "MALFORMED_PROVIDER_RESPONSE"
+    assert captured.value.retryable
+    assert captured.value.metadata == {"request_id": "request_1", "response_shape": ["error"]}
+
+
+@pytest.mark.parametrize("value", [None, {}, "wrong"])
+def test_openrouter_invalid_choices_envelope_is_provider_error(value):
+    with pytest.raises(ProviderError) as captured:
+        OpenRouterProviderAdapter.normalize({"choices": value}, "requested/model", "request_2")
+    assert captured.value.code == "MALFORMED_PROVIDER_RESPONSE"
+    assert captured.value.retryable
+
+
+async def test_openai_stateless_continuation_preserves_native_function_item_id(monkeypatch):
+    adapter = OpenAIProviderAdapter("https://api.openai.com/v1")
+    captured = {}
+
+    async def request(_method, _path, **kwargs):
+        captured.update(kwargs["json"])
+        return httpx.Response(
+            200,
+            json={
+                "id": "resp_2", "model": "exact", "status": "completed",
+                "output": [{"type": "message", "content": [{"type": "output_text", "text": "4"}]}],
+                "usage": {"input_tokens": 5, "output_tokens": 1, "total_tokens": 6},
+            },
+            request=httpx.Request("POST", "https://api.openai.com/v1/responses"),
+        )
+
+    monkeypatch.setattr(adapter, "request", request)
+    await adapter.generate(
+        model_id="exact",
+        messages=[
+            {"role": "user", "content": "calculate"},
+            {"type": "provider_output_item", "provider": "openai", "item": {
+                "type": "reasoning", "id": "rs_native", "summary": [], "encrypted_content": "opaque",
+            }},
+            {"type": "provider_output_item", "provider": "openai", "item": {
+                "type": "function_call", "id": "fc_native", "call_id": "call_native",
+                "name": "calculator", "arguments": '{"expression":"2+2"}', "status": "completed",
+            }},
+            {"type": "function_call_output", "call_id": "call_native", "output": '{"result":4}'},
+        ],
+        max_tokens=16, temperature=0, seed=1,
+    )
+    assert captured["input"][1] == {
+        "type": "reasoning", "id": "rs_native", "summary": [], "encrypted_content": "opaque",
+    }
+    assert captured["input"][2] == {
+        "type": "function_call", "id": "fc_native", "call_id": "call_native",
+        "name": "calculator", "arguments": '{"expression":"2+2"}', "status": "completed",
+    }
+    assert captured["input"][3]["call_id"] == "call_native"
+    assert captured["include"] == ["reasoning.encrypted_content"]
+
+
+async def test_model_call_contract_canary_covers_all_four_phases():
+    schema = ToolRegistry().schemas(["calculator"])[0]
+    result = await model_capability_canary(MockProvider("openai"), "mock", schema)
+    assert result == {"ok": True, "code": "OK", "model_id": "mock", "calls": 4, "recoveries": []}
+
+
+async def test_model_call_contract_canary_recovers_once_from_truncated_json():
+    class TruncatedJsonOnceProvider(MockProvider):
+        async def generate(self, **kwargs):
+            result = await super().generate(**kwargs)
+            prompt = str(kwargs["messages"][-1].get("content", ""))
+            if "HARNESSHIFT_CAPABILITY_JSON " in prompt:
+                result.final_answer = ""
+                result.usage["output_tokens"] = kwargs["max_tokens"]
+                result.provider_metadata["finish_reason"] = "length"
+            return result
+
+    schema = ToolRegistry().schemas(["calculator"])[0]
+    result = await model_capability_canary(TruncatedJsonOnceProvider("openrouter"), "qwen", schema)
+    assert result == {
+        "ok": True, "code": "OK", "model_id": "qwen", "calls": 5,
+        "recoveries": ["structured_json"],
+    }
+
+
+async def test_model_call_contract_canary_recovers_once_from_empty_text():
+    class EmptyTextOnceProvider(MockProvider):
+        async def generate(self, **kwargs):
+            result = await super().generate(**kwargs)
+            prompt = str(kwargs["messages"][-1].get("content", ""))
+            if "HARNESSHIFT_CAPABILITY_TEXT " in prompt:
+                result.final_answer = ""
+                result.usage["output_tokens"] = kwargs["max_tokens"]
+                result.provider_metadata["finish_reason"] = "length"
+            return result
+
+    schema = ToolRegistry().schemas(["calculator"])[0]
+    result = await model_capability_canary(EmptyTextOnceProvider("openrouter"), "qwen", schema)
+    assert result == {
+        "ok": True, "code": "OK", "model_id": "qwen", "calls": 5,
+        "recoveries": ["plain_text"],
+    }
 
 
 def test_429_error_normalization_and_retry_after():
@@ -120,8 +236,8 @@ def test_retrieval_success_size_and_content_type(monkeypatch):
     retriever = WebRetriever(1, 20, 10, "test", FakeClient)
     assert retriever.retrieve({"url": "https://example.com"})["text"] == "Hello"
     FakeClient.response = FakeResponse(chunks=(b"x" * 21,))
-    with pytest.raises(ToolError) as too_large: retriever.retrieve({"url": "https://example.com"})
-    assert too_large.value.code == "RESPONSE_TOO_LARGE"
+    bounded = retriever.retrieve({"url": "https://example.com"})
+    assert bounded["text"] == "x" * 10 and bounded["truncated"]
     FakeClient.response = FakeResponse(content_type="application/octet-stream")
     with pytest.raises(ToolError) as invalid: retriever.retrieve({"url": "https://example.com"})
     assert invalid.value.code == "CONTENT_TYPE_BLOCKED"

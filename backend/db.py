@@ -44,6 +44,8 @@ JSON_COLUMNS = {
     "provider_metadata_json": "provider_metadata",
     "metadata_json": "metadata",
     "checks_json": "checks",
+    "validation_json": "validation",
+    "selection_metadata_json": "selection_metadata",
 }
 
 
@@ -103,19 +105,135 @@ class Database:
 
     def import_benchmark(self, path: Path) -> int:
         document = json.loads(path.read_text(encoding="utf-8"))
+        from .benchmark import task_row_payload, validate_document
+
+        validation = validate_document(document)
+        if document.get("validity") != "fixture" and not validation["valid"]:
+            failures = [
+                f"{item['task_id']}: {', '.join(item['errors'])}"
+                for item in validation["results"] if not item["valid"]
+            ]
+            raise ValueError("Benchmark validation failed: " + "; ".join(failures))
+        by_id = {item["task_id"]: item for item in validation["results"]}
         with self.transaction() as connection:
             for task in document["tasks"]:
                 connection.execute(
                     """INSERT INTO tasks(task_id,task_version,benchmark_version,validity,task_type,
                     difficulty,tool_requirement,allowed_tools_json,prompt,expected_output_type,grader_type,
-                    ground_truth_json,constraints_json,tags_json,source_snapshot_json)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(task_id) DO NOTHING""",
-                    (task["task_id"], task["task_version"], document["benchmark_version"], document["validity"],
-                     task["task_type"], task["difficulty"], task["tool_requirement"], canonical_json(task["allowed_tools"]),
-                     task["prompt"], task["expected_output_type"], task["grader_type"], canonical_json(task["ground_truth"]),
-                     canonical_json(task["constraints"]), canonical_json(task["tags"]), canonical_json(task.get("source_snapshot"))),
+                    ground_truth_json,constraints_json,tags_json,source_snapshot_json,pilot,
+                    validation_status,validation_json,source_task_id,selection_metadata_json)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(task_id) DO NOTHING""",
+                    task_row_payload(task, document, by_id[task["task_id"]]),
+                )
+            version = document["benchmark_version"]
+            status = document.get("status", "DRAFT")
+            connection.execute(
+                """INSERT INTO benchmark_versions(benchmark_version,name,status,target_task_count,
+                manifest_hash,metadata_json,created_at,frozen_at) VALUES (?,?,?,?,?,?,?,?)
+                ON CONFLICT(benchmark_version) DO NOTHING""",
+                (
+                    version, document.get("name", version), status,
+                    document.get("target_task_count", len(document["tasks"])),
+                    validation["content_hash"] if status == "FROZEN" else None,
+                    canonical_json({"validation": validation}), utcnow(),
+                    utcnow() if status == "FROZEN" else None,
+                ),
+            )
+            next_position = connection.execute(
+                "SELECT COALESCE(MAX(position), -1) + 1 FROM benchmark_members WHERE benchmark_version=?",
+                (version,),
+            ).fetchone()[0]
+            for position, task in enumerate(document["tasks"]):
+                connection.execute(
+                    """INSERT INTO benchmark_members(benchmark_version,task_id,position,selection_metadata_json)
+                    VALUES (?,?,?,?) ON CONFLICT(benchmark_version,task_id) DO NOTHING""",
+                    (version, task["task_id"], next_position + position, canonical_json({})),
                 )
         return len(document["tasks"])
+
+    def initialize_research_benchmarks(self, root: Path) -> None:
+        pilot1 = root / "benchmark" / "pilot1" / "pilot1_v1.json"
+        if pilot1.exists():
+            self.import_benchmark(pilot1)
+
+        def import_selection(selection_path: Path) -> None:
+            if not selection_path.exists():
+                return
+            selection = json.loads(selection_path.read_text(encoding="utf-8"))
+            with self.transaction() as connection:
+                connection.execute(
+                    """INSERT INTO benchmark_versions(benchmark_version,name,status,target_task_count,
+                    manifest_hash,metadata_json,created_at,frozen_at) VALUES (?,?,?,?,?,?,?,?)
+                    ON CONFLICT(benchmark_version) DO NOTHING""",
+                    (
+                        selection["benchmark_version"], selection["name"], selection["status"],
+                        len(selection["tasks"]), sha256_json(selection["tasks"]),
+                        canonical_json({
+                            "source_pilot": selection.get("source_pilot"),
+                            "source_benchmark": selection.get("source_benchmark"),
+                            "selected_before_execution": selection.get(
+                                "selected_before_pilot2_execution",
+                                selection.get("selected_before_execution", True),
+                            ),
+                            "selection_policy": selection["selection_policy"],
+                        }), utcnow(), utcnow(),
+                    ),
+                )
+                for position, item in enumerate(selection["tasks"]):
+                    connection.execute(
+                        """INSERT INTO benchmark_members(benchmark_version,task_id,position,selection_metadata_json)
+                        VALUES (?,?,?,?) ON CONFLICT(benchmark_version,task_id) DO NOTHING""",
+                        (
+                            selection["benchmark_version"], item["task_id"], position,
+                            canonical_json({
+                                "source_pilot": selection.get("source_pilot"),
+                                "source_benchmark": selection.get("source_benchmark"),
+                                "selection_reason": item["selection_reason"],
+                                "selected_before_execution": True,
+                            }),
+                        ),
+                    )
+
+        import_selection(root / "benchmark" / "pilot1" / "pilot1_v2_selection.json")
+        import_selection(root / "benchmark" / "pilot2_selection.json")
+        import_selection(root / "benchmark" / "pilot2_selection_v2.json")
+
+        selection_path = root / "benchmark" / "pilot2_selection_v2.json"
+        if selection_path.exists():
+            with self.transaction() as connection:
+                connection.execute(
+                    """INSERT INTO benchmark_versions(benchmark_version,name,status,target_task_count,
+                    metadata_json,created_at) VALUES ('v2','Benchmark v2','DRAFT',72,?,?)
+                    ON CONFLICT(benchmark_version) DO NOTHING""",
+                    (canonical_json({"target_distribution": "24 easy / 24 medium / 24 hard; 24 per tool band"}), utcnow()),
+                )
+                pilot_rows = connection.execute(
+                    "SELECT task_id FROM tasks WHERE pilot='pilot_1' ORDER BY task_id"
+                ).fetchall()
+                for position, row in enumerate(pilot_rows):
+                    connection.execute(
+                        """INSERT INTO benchmark_members(benchmark_version,task_id,position,selection_metadata_json)
+                        VALUES ('v2',?,?,?) ON CONFLICT(benchmark_version,task_id) DO NOTHING""",
+                        (row["task_id"], position, canonical_json({"source": "pilot_1_research_task"})),
+                    )
+                decisions = [
+                    ("methodology", "Pilot 1 task set frozen."),
+                    ("methodology", "Pilot 2 subset selected from Pilot 1 and frozen before execution."),
+                ]
+                for category, text in decisions:
+                    exists = connection.execute(
+                        "SELECT 1 FROM decision_log WHERE experiment_id IS NULL AND text=?", (text,)
+                    ).fetchone()
+                    if not exists:
+                        connection.execute(
+                            """INSERT INTO decision_log(entry_id,experiment_id,author,category,text,created_at)
+                            VALUES (?,?,?,?,?,?)""",
+                            (f"NOTE-{uuid.uuid4().hex}", None, "system", category, text, utcnow()),
+                        )
+
+        completion = root / "benchmark" / "v2_completion.json"
+        if completion.exists():
+            self.import_benchmark(completion)
 
     @staticmethod
     def _table_exists(connection: sqlite3.Connection, table: str) -> bool:
@@ -151,13 +269,13 @@ class Database:
     def create_experiment(self, manifest: dict[str, Any]) -> dict[str, Any]:
         experiment_id = f"EXP-{datetime.now(UTC).strftime('%Y%m%d')}-{uuid.uuid4().hex[:8].upper()}"
         now = utcnow()
-        manifest = {**manifest, "experiment_id": experiment_id, "schema_version": "3.0"}
+        manifest = {**manifest, "experiment_id": experiment_id, "schema_version": "3.2"}
         with self.transaction() as connection:
             connection.execute(
                 """INSERT INTO experiments(experiment_id,name,mode,status,schema_version,
-                benchmark_version,manifest_json,created_at) VALUES (?,?,?,?,?,?,?,?)""",
+                benchmark_version,manifest_json,created_at,stage) VALUES (?,?,?,?,?,?,?,?,?)""",
                 (experiment_id, manifest["name"], manifest["mode"], ExperimentStatus.DRAFT,
-                 "3.0", manifest["benchmark_version"], canonical_json(manifest), now),
+                 "3.2", manifest["benchmark_version"], canonical_json(manifest), now, manifest.get("stage")),
             )
             self._event(connection, experiment_id, None, "experiment_created", "DRAFT", {})
         return self.get_experiment(experiment_id)  # type: ignore[return-value]
@@ -195,7 +313,7 @@ class Database:
         for model_id in manifest["selected_model_ids"]:
             for harness_id in manifest["selected_harnesses"]:
                 for task_id in manifest["selected_task_ids"]:
-                    for repetition in range(manifest["repetitions"]):
+                    for repetition in range(1, manifest["repetitions"] + 1):
                         combinations.append((model_id, harness_id, task_id, repetition))
         if manifest.get("randomize_order", True):
             random.Random(manifest["seed"]).shuffle(combinations)
@@ -215,21 +333,34 @@ class Database:
             run_id = f"RUN-{uuid.uuid4().hex}"
             connection.execute(
                 """INSERT INTO runs(run_id,experiment_id,model_id,provider,harness_id,task_id,
-                repetition,execution_order,status,normalized_input_json,created_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                repetition,execution_order,status,normalized_input_json,created_at,stage,
+                task_type,difficulty,tool_requirement)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (run_id, experiment_id, model_id, provider, harness_id, task_id, repetition,
-                 order, RunStatus.QUEUED, canonical_json(normalized), utcnow()),
+                 order, RunStatus.QUEUED, canonical_json(normalized), utcnow(), manifest.get("stage"),
+                 task["task_type"], task["difficulty"], task["tool_requirement"]),
             )
             self._event(connection, experiment_id, run_id, "run_queued", "QUEUED", {"execution_order": order})
 
-    def list_runs(self, experiment_id: str, status: str | None = None) -> list[dict[str, Any]]:
+    def list_runs(
+        self,
+        experiment_id: str,
+        status: str | None = None,
+        compact: bool = False,
+    ) -> list[dict[str, Any]]:
+        columns = (
+            "run_id,model_id,provider,harness_id,task_id,repetition,stage,task_type,difficulty,"
+            "tool_requirement,status,score,cost_usd,total_tokens,tool_calls,failure_type,error_code,"
+            "execution_latency_ms"
+            if compact else "*"
+        )
         if status:
             return self.fetch_all(
-                "SELECT * FROM runs WHERE experiment_id=? AND status=? ORDER BY execution_order",
+                f"SELECT {columns} FROM runs WHERE experiment_id=? AND status=? ORDER BY execution_order",
                 (experiment_id, status),
             )
         return self.fetch_all(
-            "SELECT * FROM runs WHERE experiment_id=? ORDER BY execution_order", (experiment_id,)
+            f"SELECT {columns} FROM runs WHERE experiment_id=? ORDER BY execution_order", (experiment_id,)
         )
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
@@ -245,6 +376,13 @@ class Database:
             "SELECT * FROM events WHERE experiment_id=? AND event_id>? ORDER BY event_id",
             (experiment_id, after),
         )
+
+    def latest_event_id(self, experiment_id: str) -> int:
+        row = self.fetch_one(
+            "SELECT COALESCE(MAX(event_id), 0) AS event_id FROM events WHERE experiment_id=?",
+            (experiment_id,),
+        )
+        return int(row["event_id"]) if row else 0
 
     def add_event(self, experiment_id: str, run_id: str | None, event_type: str, status: str | None, metadata: dict[str, Any], stage: str | None = None) -> None:
         with self.transaction() as connection:

@@ -97,10 +97,9 @@ def test_request_parameters_and_result_limit_are_bounded():
 
 @pytest.mark.parametrize("payload", [{"results": []}, {"results": [{"title": "missing"}]}])
 def test_empty_or_missing_result_fields_are_no_results(payload):
-    with pytest.raises(ToolError) as captured:
-        provider(lambda *args, **kwargs: response(payload=payload)).search({"query": "test"})
-    assert captured.value.code == "SEARXNG_NO_RESULTS"
-    assert captured.value.infrastructure
+    result = provider(lambda *args, **kwargs: response(payload=payload)).search({"query": "test"})
+    assert result["results"] == []
+    assert result["metadata"]["no_results"]
 
 
 def test_malformed_json_and_response_shape():
@@ -148,9 +147,9 @@ def test_timeout_and_unavailable_normalization():
 ])
 def test_unsafe_search_results_are_rejected(url):
     payload = {"results": [{"title": "unsafe", "url": url}]}
-    with pytest.raises(ToolError) as captured:
-        provider(lambda *args, **kwargs: response(payload=payload)).search({"query": "test"})
-    assert captured.value.code == "SEARXNG_NO_RESULTS"
+    result = provider(lambda *args, **kwargs: response(payload=payload)).search({"query": "test"})
+    assert result["results"] == []
+    assert result["metadata"]["no_results"]
 
 
 def test_health_reachable_json_disabled_and_unavailable():

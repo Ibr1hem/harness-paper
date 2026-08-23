@@ -21,5 +21,4 @@ npm run dev
 
 Open `http://localhost:5173`. The API is at `http://localhost:8000`.
 
-See [docs/architecture.md](docs/architecture.md) and [docs/experiment_runtime.md](docs/experiment_runtime.md) before enabling live providers.
-
+See [docs/architecture.md](docs/architecture.md), [docs/experiment_runtime.md](docs/experiment_runtime.md), and [docs/research_lifecycle.md](docs/research_lifecycle.md) before enabling live providers.

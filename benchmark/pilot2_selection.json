@@ -1,0 +1,20 @@
+{
+  "benchmark_version": "v2-pilot2-1",
+  "name": "Pilot 2 — Frozen Stability Subset",
+  "status": "FROZEN",
+  "source_pilot": "pilot_1",
+  "selected_before_pilot2_execution": true,
+  "selection_policy": "Pre-registered coverage subset. After Pilot 1, the researcher may create a new version using observed variation and grader quality, but must record the reasoning before Pilot 2 starts.",
+  "tasks": [
+    {"task_id": "P1-002", "selection_reason": "Easy no-tool stable factual baseline."},
+    {"task_id": "P1-004", "selection_reason": "Medium no-tool technical classification."},
+    {"task_id": "P1-006", "selection_reason": "Medium no-tool multi-constraint behavior."},
+    {"task_id": "P1-007", "selection_reason": "Easy optional-tool arithmetic baseline."},
+    {"task_id": "P1-009", "selection_reason": "Hard optional-tool statistical reasoning."},
+    {"task_id": "P1-012", "selection_reason": "Medium optional-tool structured extraction."},
+    {"task_id": "P1-013", "selection_reason": "Medium required-tool multi-step calculation."},
+    {"task_id": "P1-016", "selection_reason": "Hard required web evidence reconciliation."},
+    {"task_id": "P1-018", "selection_reason": "Easy required retrieval verification."},
+    {"task_id": "P1-020", "selection_reason": "Hard multi-source retrieval and calculation."}
+  ]
+}
