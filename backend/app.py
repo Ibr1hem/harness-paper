@@ -36,6 +36,7 @@ from .schemas import (
     DiagnosticRequest,
     ExperimentCreate,
     FreezeBenchmarkConfirmation,
+    PaperBundleRequest,
     RetryConfirmation,
     SkipPilot2Confirmation,
     StartConfirmation,
@@ -1060,6 +1061,48 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except KeyError as exc:
             raise HTTPException(404, "Experiment not found") from exc
         return FileResponse(path, media_type="application/zip", filename=path.name)
+
+    @app.post("/api/experiments/{experiment_id}/export/paper-bundle")
+    def export_paper_bundle(experiment_id: str, payload: PaperBundleRequest) -> Response:
+        if not payload.sections:
+            raise HTTPException(422, "Select at least one paper-export section")
+        try:
+            content = exports.paper_bundle(
+                experiment_id, set(payload.sections), payload.figure_format,
+            )
+        except KeyError as exc:
+            raise HTTPException(404, "Experiment not found") from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return Response(
+            content,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": (
+                    f'attachment; filename="{experiment_id}-paper-export.zip"'
+                ),
+            },
+        )
+
+    @app.get("/api/experiments/{experiment_id}/export/paper-overview.png")
+    def export_paper_overview_png(
+        experiment_id: str, dpi: int = Query(150, ge=72, le=300),
+    ) -> Response:
+        try:
+            content = exports.paper_overview_png(experiment_id, dpi)
+        except KeyError as exc:
+            raise HTTPException(404, "Experiment not found") from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return Response(
+            content,
+            media_type="image/png",
+            headers={
+                "Content-Disposition": (
+                    f'attachment; filename="{experiment_id}-all-paper-figures.png"'
+                ),
+            },
+        )
 
     return app
 

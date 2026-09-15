@@ -213,3 +213,14 @@ def test_all_paper_tables_and_figures_export(db, manifest, tmp_path):
         assert service.figure(experiment_id, "svg", 150, figure_name)[0].startswith(b"<?xml")
     assert service.figure(experiment_id, "png", 300)[0].startswith(b"\x89PNG")
     assert service.figure(experiment_id, "pdf", 150)[0].startswith(b"%PDF")
+
+    bundle = service.paper_bundle(experiment_id, {"final_dataset", "qc"}, "svg")
+    with zipfile.ZipFile(io.BytesIO(bundle)) as archive:
+        names = set(archive.namelist())
+        assert "data/final_outcomes.jsonl" in names
+        assert "analysis/qc.json" in names
+        assert not any(name.startswith("raw/") for name in names)
+        assert not any(name.startswith("figures/") for name in names)
+
+    overview = service.paper_overview_png(experiment_id, 72)
+    assert overview.startswith(b"\x89PNG\r\n\x1a\n")

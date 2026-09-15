@@ -107,6 +107,26 @@ class DiagnosticRequest(BaseModel):
     diagnostic_type: Literal["text", "calculator"] = "text"
 
 
+class PaperBundleRequest(BaseModel):
+    sections: list[Literal[
+        "final_dataset",
+        "raw_attempts",
+        "tables",
+        "figures",
+        "statistics",
+        "qc",
+        "provenance",
+    ]] = Field(default_factory=lambda: [
+        "final_dataset",
+        "tables",
+        "figures",
+        "statistics",
+        "qc",
+        "provenance",
+    ])
+    figure_format: Literal["png", "svg", "pdf"] = "png"
+
+
 class DecisionLogCreate(BaseModel):
     experiment_id: str | None = None
     author: str = Field("researcher", min_length=1, max_length=100)

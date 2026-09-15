@@ -33,7 +33,7 @@ test("does not open a live event stream for a completed experiment", async () =>
   vi.stubGlobal("fetch", vi.fn(async (input: string) => {
     const body = input.endsWith("/experiments") ? [experiment]
       : input.endsWith("/experiments/EXP-COMPLETED") ? experiment
-      : input.endsWith("/runs") ? []
+      : input.includes("/runs?") ? []
       : input.endsWith("/analysis") ? { empty: true }
       : {};
     return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
@@ -42,6 +42,33 @@ test("does not open a live event stream for a completed experiment", async () =>
   expect(await screen.findByRole("heading", { name: "Completed Pilot" })).toBeInTheDocument();
   expect(screen.getByText("Not tracked")).toBeInTheDocument();
   expect(eventSources).toHaveLength(0);
+});
+
+test("paper export offers selectable ZIP contents and a combined PNG", async () => {
+  const experiment = {
+    experiment_id: "EXP-PAPER", name: "Paper Dataset", mode: "full_experiment",
+    status: "COMPLETED", manifest_hash: "abc",
+    manifest: { benchmark_version: "v2", stage: "FULL_EXPERIMENT" },
+    planned_runs: 1, run_counts: { COMPLETED: 1 }, actual_cost_usd: 0,
+    created_at: new Date().toISOString(),
+  };
+  vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+    const body = input.endsWith("/experiments") ? [experiment]
+      : input.endsWith("/experiments/EXP-PAPER") ? experiment
+      : input.includes("/experiments/EXP-PAPER/runs?") ? []
+      : input.endsWith("/analysis") ? { empty: false, matrix: [] }
+      : {};
+    return new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+  }));
+  const view = render(<App />);
+  await screen.findByRole("heading", { name: "Paper Dataset" });
+  fireEvent.click(within(view.container).getByRole("button", { name: "Export" }));
+  expect(screen.getByRole("heading", { name: "Custom paper ZIP" })).toBeInTheDocument();
+  expect(screen.getByLabelText(/Final analyzed dataset/)).toBeChecked();
+  expect(screen.getByLabelText(/Raw attempts and events/)).toBeChecked();
+  expect(screen.getByRole("button", { name: "Export Selected as ZIP" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Export Everything as PNG" })).toBeEnabled();
+  expect(screen.getByLabelText("Figure file type")).toHaveValue("png");
 });
 
 test("does not open a replaying event stream for global running-state refreshes", async () => {

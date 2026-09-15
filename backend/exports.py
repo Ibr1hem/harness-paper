@@ -310,6 +310,127 @@ Generated {source_metadata['generated_at']}. No API secrets are included.
 """)
         return output
 
+    def paper_bundle(
+        self, experiment_id: str, sections: set[str], figure_format: str = "png",
+    ) -> bytes:
+        experiment = self.db.get_experiment(experiment_id)
+        if not experiment:
+            raise KeyError(experiment_id)
+        report = self.paper.report(experiment_id)
+        output = io.BytesIO()
+        with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("README.md", self._paper_bundle_readme(report, sections, figure_format))
+            if "final_dataset" in sections:
+                archive.writestr("data/final_outcomes.jsonl", "\n".join(
+                    canonical_json(row) for row in report["final_outcomes"]
+                ))
+                archive.writestr("data/analyzed_outcomes.jsonl", "\n".join(
+                    canonical_json(row) for row in report["final_outcomes"] if row["score"] is not None
+                ))
+                archive.writestr("data/missing_conditions.json", json.dumps(report["missing_conditions"], indent=2))
+            if "raw_attempts" in sections:
+                archive.writestr("raw/attempts.csv", self.runs(experiment_id, "csv")[0])
+                archive.writestr("raw/attempts.jsonl", self.runs(experiment_id, "jsonl")[0])
+                archive.writestr("raw/events.jsonl", "\n".join(
+                    canonical_json(row) for row in self.db.events(experiment_id)
+                ))
+            if "tables" in sections:
+                for table_name in self.paper_tables(experiment_id):
+                    for format_name, extension in (
+                        ("csv", "csv"), ("json", "json"),
+                        ("markdown", "md"), ("latex", "tex"),
+                    ):
+                        archive.writestr(
+                            f"tables/{table_name}.{extension}",
+                            self.table(experiment_id, format_name, table_name)[0],
+                        )
+            if "figures" in sections:
+                for figure_name in self.paper_figure_names():
+                    archive.writestr(
+                        f"figures/{figure_name}.{figure_format}",
+                        self.figure(experiment_id, figure_format, 300, figure_name)[0],
+                    )
+                    archive.writestr(
+                        f"figures/{figure_name}.metadata.json",
+                        json.dumps(self.figure_metadata(experiment_id, figure_name), indent=2),
+                    )
+            if "statistics" in sections:
+                archive.writestr("analysis/inferential_model.json", json.dumps(report["inferential_model"], indent=2))
+                archive.writestr("analysis/pairwise_comparisons.json", json.dumps(report["pairwise_comparisons"], indent=2))
+                archive.writestr("analysis/missingness_sensitivity.json", json.dumps(report["sensitivity"], indent=2))
+            if "qc" in sections:
+                archive.writestr("analysis/qc.json", json.dumps(report["qc"], indent=2))
+            if "provenance" in sections:
+                archive.writestr("provenance/original_manifest.json", json.dumps(experiment["manifest"], indent=2))
+                archive.writestr("provenance/source_metadata.json", json.dumps(self.source_metadata(experiment), indent=2))
+                amendments = self.db.fetch_all(
+                    "SELECT * FROM analysis_amendments WHERE experiment_id=? ORDER BY created_at",
+                    (experiment_id,),
+                )
+                archive.writestr("provenance/analysis_amendments.json", json.dumps([
+                    {**{key: value for key, value in row.items() if key != "amendment_json"},
+                     "amendment": json.loads(row["amendment_json"])}
+                    for row in amendments
+                ], indent=2))
+        return output.getvalue()
+
+    @staticmethod
+    def paper_figure_names() -> tuple[str, ...]:
+        return (
+            "model-harness-heatmap", "harness-delta", "ranking-by-harness",
+            "cost-vs-performance", "tool-usage", "execution-latency",
+            "failure-tool-behavior", "repetition-stability",
+        )
+
+    @staticmethod
+    def _paper_bundle_readme(
+        report: dict[str, Any], sections: set[str], figure_format: str,
+    ) -> str:
+        accounting = report["accounting"]
+        return f"""# HarnessShift paper export
+
+Analysis: {report['analysis_version']}
+
+- Planned conditions: {accounting['planned_conditions']:,}
+- Analyzed outcomes: {accounting['analyzed_conditions']:,}
+- Missing infrastructure outcomes: {accounting['missing_conditions']:,}
+- Execution attempts: {accounting['attempts']:,}
+
+Attempts are provenance, not independent observations.
+
+Included sections: {', '.join(sorted(sections)) or 'none'}
+Figure format: {figure_format}
+"""
+
+    def paper_overview_png(self, experiment_id: str, dpi: int = 150) -> bytes:
+        from PIL import Image, ImageDraw
+
+        rendered = []
+        for name in self.paper_figure_names():
+            content, _ = self.figure(experiment_id, "png", dpi, name)
+            image = Image.open(io.BytesIO(content)).convert("RGB")
+            image.thumbnail((1400, 900))
+            rendered.append((name, image.copy()))
+        margin, title_height, label_height = 40, 90, 40
+        cell_width = max(image.width for _, image in rendered) + margin * 2
+        cell_height = max(image.height for _, image in rendered) + label_height + margin
+        canvas = Image.new("RGB", (cell_width * 2, title_height + cell_height * 4), "white")
+        draw = ImageDraw.Draw(canvas)
+        report = self.paper.report(experiment_id)
+        draw.text((margin, 25), (
+            f"HarnessShift Paper Figures | {report['analysis_version']} | "
+            f"N={report['accounting']['analyzed_conditions']:,} | "
+            f"Missing={report['accounting']['missing_conditions']}"
+        ), fill="black")
+        for index, (name, image) in enumerate(rendered):
+            column, row = index % 2, index // 2
+            x, y = column * cell_width + margin, title_height + row * cell_height
+            draw.text((x, y), name.replace("-", " ").title(), fill="black")
+            canvas.paste(image, (x, y + label_height))
+        output = io.BytesIO()
+        canvas.save(output, format="PNG", dpi=(dpi, dpi), optimize=True)
+        return output.getvalue()
+
     @staticmethod
     def source_metadata(experiment: dict[str, Any]) -> dict[str, Any]:
         stage = infer_stage(experiment) or "UNSPECIFIED"

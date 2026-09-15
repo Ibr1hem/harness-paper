@@ -256,7 +256,63 @@ function PaperTables({active,analysis}:{active:Experiment|null;analysis:any}) {
   const tables=[["experiment-completion","Experiment Completion"],["model-harness-performance","Model x Harness Performance"],["harness-delta","Harness Effect Relative to H0"],["model-ranking","Model Ranking by Harness"],["cost-efficiency","Cost & Efficiency"],["tool-failure-behavior","Tool / Failure Behavior"],["inferential-model","Inferential Model"],["pairwise-comparisons","Pairwise Comparisons"],["missingness-sensitivity","Missingness Sensitivity"],["repetition-stability","Repetition Stability"]];
   return <div className="stack"><section className="panel"><h3>Paper Tables</h3><p>Primary denominator: N={analysis.paper_analysis?.accounting?.analyzed_conditions??"-"}. Missing observations remain null.</p><Heatmap data={analysis.matrix}/></section>{tables.map(([id,title])=><section className="panel" key={id}><div className="panel-title"><div><h3>{title}</h3><small>{analysis.analysis_version}</small></div><div className="actions">{[["csv","CSV"],["json","JSON"],["latex","LaTeX"],["markdown","Markdown"]].map(([format,label])=><a className="button secondary" href={`/api/experiments/${active.experiment_id}/export/tables/${id}.${format}`} key={format}>{label}</a>)}</div></div></section>)}</div>;
 }
-function Export({ active, notify, fail }: { active: Experiment | null; notify: (s:string)=>void; fail:(s:string)=>void }) { if (!active) return <Empty />; return <div className="stack"><section className="panel"><Badge>{resultLabel(active)}</Badge><p>Only Full Experiment observations are primary paper evidence. Pilot exports remain explicitly exploratory.</p></section><div className="split"><section className="panel"><h3>Raw observations</h3><p>Every repetition is retained; no pre-averaging or cross-stage mixing.</p>{["csv","json","jsonl"].map(format => <a className="button secondary" href={`/api/experiments/${active.experiment_id}/export/runs.${format}`} key={format}>Runs {format.toUpperCase()}</a>)}</section><section className="panel"><h3>Reproducibility package</h3><p>Manifest, source label, raw events, runs, analysis, tasks, pricing snapshot, and decision log.</p><button onClick={() => fetch(`/api/experiments/${active.experiment_id}/export/package`, {method:"POST"}).then(async response => { if(!response.ok) throw new Error(await response.text()); const url=URL.createObjectURL(await response.blob()); const link=document.createElement("a"); link.href=url; link.download=`${active.experiment_id}-reproducibility.zip`; link.click(); URL.revokeObjectURL(url); notify("Package exported"); }).catch(error => fail(error.message))}>Export Experiment Package</button></section></div></div>; }
+const paperExportSections = [
+  ["final_dataset", "Final analyzed dataset", "Selected final outcomes, analyzable rows, and declared missing conditions."],
+  ["raw_attempts", "Raw attempts and events", "All immutable retry attempts and the observable event log."],
+  ["tables", "Paper tables", "Every paper table as CSV, JSON, Markdown, and LaTeX."],
+  ["figures", "Paper figures", "All eight figures in the format selected below, with metadata."],
+  ["statistics", "Statistical analysis", "Inferential model, pairwise comparisons, and sensitivity results."],
+  ["qc", "Quality control", "QC findings and readiness evidence."],
+  ["provenance", "Manifest and provenance", "Original locked manifest, amendments, and source metadata."],
+] as const;
+
+function Export({ active, notify, fail }: { active: Experiment | null; notify: (s:string)=>void; fail:(s:string)=>void }) {
+  const [sections, setSections] = useState<string[]>(paperExportSections.map(([id]) => id));
+  const [figureFormat, setFigureFormat] = useState("png");
+  const [busy, setBusy] = useState("");
+  if (!active) return <Empty />;
+
+  const download = async (path: string, filename: string, method = "GET", body?: object) => {
+    setBusy(filename);
+    try {
+      const response = await fetch(path, {
+        method,
+        headers: body ? { "Content-Type": "application/json" } : undefined,
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      if (!response.ok) throw new Error(await response.text());
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 0);
+      notify(`${filename} exported`);
+    } catch (error) {
+      fail(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy("");
+    }
+  };
+  const toggle = (id: string) => setSections(current => current.includes(id) ? current.filter(value => value !== id) : [...current, id]);
+  const experimentId = active.experiment_id;
+
+  return <div className="stack">
+    <section className="panel"><Badge>{resultLabel(active)}</Badge><p>Only Full Experiment observations are primary paper evidence. Pilot exports remain explicitly exploratory.</p></section>
+    <section className="panel">
+      <div className="panel-title"><div><h3>Custom paper ZIP</h3><p>Choose exactly what the ZIP contains.</p></div><button className="secondary" onClick={() => setSections(sections.length === paperExportSections.length ? [] : paperExportSections.map(([id]) => id))}>{sections.length === paperExportSections.length ? "Clear all" : "Select all"}</button></div>
+      <div className="export-options">{paperExportSections.map(([id, label, description]) => <label className="export-option" key={id}><input type="checkbox" checked={sections.includes(id)} onChange={() => toggle(id)} /><span><strong>{label}</strong><small>{description}</small></span></label>)}</div>
+      <div className="export-controls"><label>Figure file type<select value={figureFormat} onChange={event => setFigureFormat(event.target.value)} disabled={!sections.includes("figures")}><option value="png">PNG</option><option value="svg">SVG</option><option value="pdf">PDF</option></select></label><button disabled={!sections.length || !!busy} onClick={() => void download(`/api/experiments/${experimentId}/export/paper-bundle`, `${experimentId}-paper-export.zip`, "POST", { sections, figure_format: figureFormat })}>{busy.endsWith("paper-export.zip") ? "Building ZIP..." : "Export Selected as ZIP"}</button></div>
+    </section>
+    <div className="split">
+      <section className="panel"><h3>All figures as one PNG</h3><p>A single 2 x 4 contact sheet containing all eight publication figures and the analysis denominator.</p><button disabled={!!busy} onClick={() => void download(`/api/experiments/${experimentId}/export/paper-overview.png?dpi=150`, `${experimentId}-all-paper-figures.png`)}>{busy.endsWith("all-paper-figures.png") ? "Rendering PNG..." : "Export Everything as PNG"}</button></section>
+      <section className="panel"><h3>Full reproducibility package</h3><p>The original complete archive remains available, including manifest, source label, events, runs, analysis, tasks, pricing, and decisions.</p><button disabled={!!busy} onClick={() => void download(`/api/experiments/${experimentId}/export/package`, `${experimentId}-reproducibility.zip`, "POST")}>Export Experiment Package</button></section>
+      <section className="panel wide"><h3>Raw observations</h3><p>Every repetition is retained; no pre-averaging or cross-stage mixing.</p><div className="actions">{["csv","json","jsonl"].map(format => <a className="button secondary" href={`/api/experiments/${experimentId}/export/runs.${format}`} key={format}>Runs {format.toUpperCase()}</a>)}</div></section>
+    </div>
+  </div>;
+}
 function History({ experiments, select }: { experiments: Experiment[]; select:(s:string)=>void }) { return <section className="panel">{!experiments.length ? <Empty /> : experiments.map(item => <button className="history row" key={item.experiment_id} onClick={() => select(item.experiment_id)}><div><strong>{item.name}</strong><small>{new Date(item.created_at).toLocaleString()} · {item.experiment_id}</small></div><Badge>{item.status}</Badge></button>)}</section>; }
 function Models() {
   const [models,setModels]=useState<Model[]>([]);
