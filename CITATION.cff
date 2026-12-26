@@ -1,0 +1,27 @@
+cff-version: 1.2.0
+message: If you use this software, please cite the paper below.
+title: HarnessShift
+type: software
+version: 3.2.3
+license: MIT
+authors:
+  - family-names: Jasim
+    given-names: Ibrahim Qusay
+    orcid: https://orcid.org/0009-0008-2944-2220
+preferred-citation:
+  type: article
+  title: "Model- and Task-Dependent Effects of Bounded Inference Harnesses: A Controlled Evaluation of LLM Performance, Cost, and Latency"
+  authors:
+    - family-names: Jasim
+      given-names: Ibrahim Qusay
+      orcid: https://orcid.org/0009-0008-2944-2220
+    - family-names: Puppala
+      given-names: Naga Sravanthi
+      orcid: https://orcid.org/0009-0006-3255-2194
+  journal: International Journal of Computer Engineering and Artificial Intelligence
+  volume: 1
+  issue: 2
+  start: 62
+  end: 80
+  year: 2026
+  url: https://ijceai.org/index.php/ijceai/article/view/17
